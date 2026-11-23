@@ -20,6 +20,7 @@ REVIEW_ENTRY_LIMIT = 20
 class ReviewLists:
     related_entries: str = ""
     withdrawn_entries: str = ""
+    read_entries: str = ""
 
 
 def _catalog_item(stored: StoredMemory) -> CatalogItem:
@@ -52,7 +53,13 @@ class ReviewSnapshot:
                     .rstrip("\n")
                 )
                 withdrawn.append(f"- {stored.entry.ref} — {title}")
-        return ReviewLists("\n".join(related[:related_limit]), "\n".join(withdrawn[:REVIEW_ENTRY_LIMIT]))
+        # Refs only: the material leaves memory tool calls out, so this is how the model learns what was read.
+        read = tuple(dict.fromkeys(ref for source in sources for ref in source.read_refs))
+        return ReviewLists(
+            "\n".join(related[:related_limit]),
+            "\n".join(withdrawn[:REVIEW_ENTRY_LIMIT]),
+            "\n".join(f"- {ref}" for ref in read[:REVIEW_ENTRY_LIMIT]),
+        )
 
 
 async def load_review_snapshot(store: MemoryStore, project: MemoryScope | None) -> ReviewSnapshot:

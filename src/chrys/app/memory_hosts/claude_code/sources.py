@@ -12,7 +12,7 @@ from typing import cast
 
 from chrys.service.memory.extraction import SourceAnnotation
 from chrys.service.memory.names import is_memory_tool
-from chrys.service.memory.related_refs import call_refs, result_refs
+from chrys.service.memory.related_refs import call_refs, read_refs, result_refs
 from chrys.service.memory.storage.store import MAX_ARGS
 from chrys.service.memory.verification import SourceKind, SourceMessage
 
@@ -51,6 +51,7 @@ class SourceCollection:
     messages: tuple[SourceMessage, ...]
     results: tuple[ToolObservation, ...]
     related_refs: tuple[str, ...] = ()
+    read_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +63,7 @@ class _Call:
     args: str
     eligible: bool
     related_refs: tuple[str, ...]
+    read_refs: tuple[str, ...]
 
     @property
     def identity(self) -> tuple[int, int]:
@@ -148,6 +150,7 @@ def _calls(
                     arguments(block.get("input")),
                     eligible and bool(name),
                     call_refs(name, block.get("input")),
+                    read_refs(name, block.get("input")),
                 )
             )
         if declarations:
@@ -213,6 +216,7 @@ def collect_sources(
     sources: dict[tuple[str, SourceKind, int], SourceMessage] = {}
     observations: dict[tuple[str, int], ToolObservation] = {}
     related: dict[str, None] = {}
+    read: dict[str, None] = {}
 
     def add(
         node: SourceRecord,
@@ -242,6 +246,7 @@ def collect_sources(
         for declaration in calls.get(node.position, ()):
             if declaration.eligible:
                 related.update(dict.fromkeys(declaration.related_refs))
+                read.update(dict.fromkeys(declaration.read_refs))
         if node.key in selected:
             if fragments := user_fragments(record):
                 add(node, "user", 0, fragments)
@@ -271,7 +276,7 @@ def collect_sources(
             if error_attributes:
                 attributes += (("is_error", "true" if error is True else "false" if error is False else "unknown"),)
             add(node, "tool_result", part, result_fragments(block.get("content")), attributes)
-    return SourceCollection(tuple(sources.values()), tuple(observations.values()), tuple(related))
+    return SourceCollection(tuple(sources.values()), tuple(observations.values()), tuple(related), tuple(read))
 
 
 def human_resets(records: Sequence[SourceRecord], selected: set[SourceKey]) -> tuple[int, ...]:

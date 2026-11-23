@@ -86,10 +86,16 @@ def messages_response(
     )
 
 
-def batch(*, messages: tuple[SourceMessage, ...] | None = None) -> ExtractionBatch:
+def batch(*, messages: tuple[SourceMessage, ...] | None = None, read_refs: tuple[str, ...] = ()) -> ExtractionBatch:
     if messages is None:
         messages = (SourceMessage(SESSION, 1, (WORDS,), item="user-one", at="2026-01-01T00:00:00Z"),)
-    source = SourceSession(SessionKey("claude-code", SESSION), PROJECT, SourceRevision(1, "a" * 64), messages)
+    source = SourceSession(
+        SessionKey("claude-code", SESSION),
+        PROJECT,
+        SourceRevision(1, "a" * 64),
+        messages,
+        read_refs=read_refs,
+    )
     return ExtractionBatch(PROJECT, (source,), "synthetic material", SourceIndex(ConversationView(messages, None)))
 
 

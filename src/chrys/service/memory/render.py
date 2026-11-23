@@ -7,8 +7,9 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 
 from chrys.foundation.text.tokenizer import TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
@@ -21,6 +22,7 @@ from .storage.store import (
     ToolResultEvidence,
     UserReportEvidence,
 )
+from .topics import topic_key
 from .tuning import V0, MemoryTuning
 from .verification import SourceVerificationError
 
@@ -29,6 +31,11 @@ if TYPE_CHECKING:
     from .storage.store import CatalogItem, Evidence, MemoryEntry, MemoryOperationError, StoredMemory
 
 CATALOG_TOKEN_BUDGET: Final = 2000
+TOPIC_TABLE_BUDGET: Final = 300
+TOPIC_TOKEN_BUDGET: Final = 2000
+IN_USE_TOKEN_BUDGET: Final = 600
+RULES_TOKEN_BUDGET: Final = 1000
+NEW_TOKEN_BUDGET: Final = 300
 WITHDRAWN_CATALOG: Final[str] = (
     "<memory_catalog>\n"
     "  <none>No saved memories are offered now; earlier memory listings no longer apply.</none>\n"
@@ -45,6 +52,15 @@ _HEADER: Final = (
     "the current files.\n"
 )
 _FOOTER: Final = "</memory_catalog>"
+_TOPICS_HEADER: Final = "Topics (expand one with memory_catalog topic=<name>; find by words with memory_search):\n"
+_OTHER_TOPICS: Final = "Other topics: "
+_WORKSPACE_HEADER: Final = _HEADER.replace(
+    "An intent entry holds the user's words: an explicit correction in the current request takes precedence.",
+    "An intent entry keeps the user's exact words in quotes; its title and body summarize those words. "
+    "If they disagree, the quotes take precedence. An explicit correction in the current request takes precedence.",
+)
+_RULES_HEADER: Final = "Rules that apply across tasks:\n"
+_NEW_HEADER: Final = "New since the last review:\n"
 
 _READ_BUDGET: Final = 4000 * TOKEN_UNITS_PER_TOKEN
 _TRUNCATED: Final = "…[truncated]"
@@ -56,6 +72,17 @@ _CATALOG_NOTICE: Final = (
 
 def _single_line(text: str) -> str:
     return re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+", " ", text)
+
+
+def _used_moment(latest_used: Mapping[str, str], ref: str) -> datetime:
+    value = latest_used.get(ref)
+    if value is None:
+        return datetime.min.replace(tzinfo=UTC)
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return moment if moment.tzinfo is not None else datetime.min.replace(tzinfo=UTC)
 
 
 def render_catalog_line(item: CatalogItem) -> str:
@@ -70,14 +97,151 @@ def _omitted(count: int, total: int) -> str:
     return f"{count} more entries not listed ({total} in total). Find them with memory_search.\n"
 
 
-def render_catalog(snapshot: CatalogSnapshot, *, tuning: MemoryTuning = V0) -> str | None:
-    """Render the complete listing, including any omission notice, within its token budget."""
+def _ordered_items(items: Sequence[CatalogItem], latest_used: Mapping[str, str] | None = None) -> list[CatalogItem]:
+    ordered = sorted(items, key=lambda item: (item.ref.partition(":")[2], item.ref.startswith("global:")))
+    ordered.sort(key=lambda item: datetime.fromisoformat(item.updated), reverse=True)
+    if latest_used and any(item.ref in latest_used for item in ordered):
+        ordered.sort(key=lambda item: _used_moment(latest_used, item.ref), reverse=True)
+    return ordered
+
+
+@dataclass(frozen=True, slots=True)
+class TopicGroup:
+    """One normalized topic with its newest spelling and all active members."""
+
+    name: str
+    items: tuple[CatalogItem, ...]
+
+
+def topic_groups(items: Sequence[CatalogItem], latest_used: Mapping[str, str] | None = None) -> list[TopicGroup]:
+    """Group both scopes using one identity rule, most recently active first."""
+    groups: dict[str, list[CatalogItem]] = {}
+    for item in items:
+        if item.topic is not None:
+            groups.setdefault(topic_key(item.topic), []).append(item)
+    result: list[TopicGroup] = []
+    for members in groups.values():
+        newest = _ordered_items(members)[0]
+        if newest.topic is not None:
+            result.append(TopicGroup(newest.topic, tuple(members)))
+
+    def activity(group: TopicGroup) -> datetime:
+        used = max(_used_moment(latest_used or {}, item.ref) for item in group.items)
+        if used != datetime.min.replace(tzinfo=UTC):
+            return used
+        return max(datetime.fromisoformat(item.updated) for item in group.items)
+
+    result.sort(key=lambda group: group.name)
+    result.sort(key=activity, reverse=True)
+    return result
+
+
+def _topic_table(groups: Sequence[TopicGroup], listed: set[str], tokenizer: MixedLanguageTokenizer) -> str:
+    """Full rows for the most active topics, then the other names, within TOPIC_TABLE_BUDGET.
+
+    A writer reuses only the topic names it can see, so topics without a row still show their
+    names; only when even the names do not fit does a count stand in for the rest.
+    """
+    rows: list[str] = []
+    for group in groups:
+        missing = sum(item.ref not in listed for item in group.items)
+        row = f"- {group.name} · {len(group.items)} entries"
+        if missing:
+            row += f" · {missing} not listed above"
+        rows.append(row + "\n")
+    names = [group.name for group in groups]
+
+    def table(full: int, named: int) -> str:
+        text = _TOPICS_HEADER + "".join(rows[:full])
+        if named > full:
+            text += _OTHER_TOPICS + "; ".join(names[full:named]) + ".\n"
+        if named < len(names):
+            text += f"{len(names) - named} more topics not listed.\n"
+        return text
+
+    budget = TOPIC_TABLE_BUDGET * TOKEN_UNITS_PER_TOKEN
+    row_units = [tokenizer.count_token_units(row) for row in rows]
+    name_units = [tokenizer.count_token_units(f"; {name}") for name in names]
+    fixed = tokenizer.count_token_units(_TOPICS_HEADER + _OTHER_TOPICS + ".\n")
+    # Drop full rows first, then names, by estimated size; the exact count confirms each pick.
+    full = named = len(names)
+    estimate = fixed + sum(row_units)
+    while True:
+        if estimate <= budget:
+            text = table(full, named)
+            if tokenizer.count_token_units(text) <= budget:
+                return text
+        if full > 0:
+            full -= 1
+            estimate += name_units[full] - row_units[full]
+        elif named > 0:
+            named -= 1
+            estimate -= name_units[named]
+        else:
+            return ""
+
+
+def _render_catalog_topics(
+    items: Sequence[CatalogItem],
+    groups: Sequence[TopicGroup],
+    tuning: MemoryTuning,
+    latest_used: Mapping[str, str] | None,
+) -> str | None:
+    ordered = _ordered_items(items, latest_used)
+    if tuning.catalog_order == "intent_first":
+        ordered.sort(key=lambda item: item.type != "intent")
+    header = _HEADER
+    if tuning.guidance_strength == "describe":
+        header = header.replace("Read an entry with memory_read before relying on it. ", "")
+    tokenizer = MixedLanguageTokenizer()
+    budget = tuning.catalog_budget * TOKEN_UNITS_PER_TOKEN
+    base_units = tokenizer.count_token_units(header + _FOOTER)
+    lines = [render_catalog_line(item) for item in ordered]
+    prefix_units = [0]
+    for line in lines:
+        prefix_units.append(prefix_units[-1] + tokenizer.count_token_units(line))
+    # Choose the longest unchanged entry prefix against the table's actual size.
+    # Its missing counts depend on that prefix, so a fixed 300-token reservation
+    # would leave usable entry space empty.
+    for count in range(len(lines), -1, -1):
+        if base_units + prefix_units[count] > budget:
+            continue
+        table = _topic_table(groups, {item.ref for item in ordered[:count]}, tokenizer)
+        notice = (
+            f"{len(lines) - count} more entries not listed ({len(lines)} in total). "
+            "Expand a topic from the table below or find them with memory_search.\n"
+            if count < len(lines)
+            else ""
+        )
+        units = base_units + prefix_units[count] + tokenizer.count_token_units(table + notice)
+        if units <= budget:
+            return header + "".join(lines[:count]) + notice + table + _FOOTER
+    return None
+
+
+def render_catalog(
+    snapshot: CatalogSnapshot,
+    *,
+    tuning: MemoryTuning = V0,
+    latest_used: Mapping[str, str] | None = None,
+    topics: bool = False,
+) -> str | None:
+    """Render the complete listing, including any omission notice, within its token budget.
+
+    Within each type, entries with a ``used`` ledger row come first, newest use
+    first; the rest keep ``updated`` order. Without a ledger the order is the
+    plain ``updated`` order.
+    """
     items = [*snapshot.project, *snapshot.global_]
     if not items:
         return None
+    if topics and (groups := topic_groups(items, latest_used)):
+        return _render_catalog_topics(items, groups, tuning, latest_used)
     # Stable sorts keep the final tie breakers independent of the timestamp's textual spelling.
     items.sort(key=lambda item: (item.ref.partition(":")[2], item.ref.startswith("global:")))
     items.sort(key=lambda item: datetime.fromisoformat(item.updated), reverse=True)
+    if latest_used and any(item.ref in latest_used for item in items):
+        items.sort(key=lambda item: _used_moment(latest_used, item.ref), reverse=True)
     if tuning.catalog_order == "intent_first":
         items.sort(key=lambda item: item.type != "intent")
     header = _HEADER
@@ -101,6 +265,143 @@ def render_catalog(snapshot: CatalogSnapshot, *, tuning: MemoryTuning = V0) -> s
     return None
 
 
+def _workspace_line(item: CatalogItem) -> str:
+    return f"- {item.ref} {item.type} — {_single_line(item.title)}\n"
+
+
+def _new_omitted(count: int) -> str:
+    return f"{count} more new entries. Find them with memory_search.\n"
+
+
+def _workspace_section(
+    header: str,
+    items: Sequence[CatalogItem],
+    budget: int,
+    tokenizer: MixedLanguageTokenizer,
+    *,
+    new: bool = False,
+) -> str:
+    if not items:
+        return ""
+    lines = [_workspace_line(item) for item in items]
+    for count in range(len(lines), -1, -1):
+        notice = _new_omitted(len(lines) - count) if new and count < len(lines) else ""
+        if count == 0 and not notice:
+            return ""
+        text = header + "".join(lines[:count]) + notice
+        if tokenizer.count_token_units(text) <= budget:
+            return text
+    return ""
+
+
+def _workspace_topic_table(groups: Sequence[TopicGroup], budget: int, tokenizer: MixedLanguageTokenizer) -> str:
+    if not groups:
+        return ""
+    rows = "".join(f"- {group.name} · {len(group.items)} entries\n" for group in groups)
+    text = _TOPICS_HEADER + rows
+    if tokenizer.count_token_units(text) <= budget:
+        return text
+    names = [group.name for group in groups]
+    # Only a table that exceeds its independent cap loses per-topic counts.
+    # Even an unusually large set of names must obey the whole-output budget.
+    for count in range(len(names), -1, -1):
+        line = "; ".join(names[:count]) + ".\n" if count else ""
+        notice = f"{len(names) - count} more topics. Find entries with memory_search.\n" if count < len(names) else ""
+        text = _TOPICS_HEADER + line + notice
+        if tokenizer.count_token_units(text) <= budget:
+            return text
+    return ""
+
+
+def render_workspace_catalog(
+    snapshot: CatalogSnapshot,
+    *,
+    rules: Sequence[str] = (),
+    tuning: MemoryTuning = V0,
+    latest_used: Mapping[str, str] | None = None,
+) -> str | None:
+    """Offer selected rules, unreviewed entries, and routes to every topic.
+
+    This host-facing catalog is independent of the historical extraction
+    catalog, whose header, rows and budgets remain frozen for replay.
+    """
+    items = [*snapshot.project, *snapshot.global_]
+    if not items:
+        return None
+    by_ref = {item.ref: item for item in items}
+    selected = [by_ref[ref] for ref in dict.fromkeys(rules) if ref in by_ref]
+    selected_refs = {item.ref for item in selected}
+    fresh = sorted(
+        (item for item in items if item.topic is None and item.ref not in selected_refs), key=lambda item: item.ref
+    )
+    fresh.sort(key=lambda item: datetime.fromisoformat(item.created or item.updated), reverse=True)
+    header = _WORKSPACE_HEADER
+    if tuning.guidance_strength == "describe":
+        header = header.replace("Read an entry with memory_read before relying on it. ", "")
+    tokenizer = MixedLanguageTokenizer()
+    budget = tuning.catalog_budget * TOKEN_UNITS_PER_TOKEN
+    available = budget - tokenizer.count_token_units(header + _FOOTER)
+    if available < 0:
+        return None
+    table = _workspace_topic_table(
+        topic_groups(items, latest_used), min(available, TOPIC_TABLE_BUDGET * TOKEN_UNITS_PER_TOKEN), tokenizer
+    )
+    available -= tokenizer.count_token_units(table)
+    # Reserve the smallest new-entry notice before giving rules the remaining space.
+    new_minimum = tokenizer.count_token_units(_NEW_HEADER + _new_omitted(len(fresh))) if fresh else 0
+    selected_text = _workspace_section(
+        _RULES_HEADER,
+        selected,
+        min(max(0, available - new_minimum), RULES_TOKEN_BUDGET * TOKEN_UNITS_PER_TOKEN),
+        tokenizer,
+    )
+    available -= tokenizer.count_token_units(selected_text)
+    fresh_text = _workspace_section(
+        _NEW_HEADER, fresh, min(available, NEW_TOKEN_BUDGET * TOKEN_UNITS_PER_TOKEN), tokenizer, new=True
+    )
+    return header + selected_text + fresh_text + table + _FOOTER
+
+
+def render_topic(snapshot: CatalogSnapshot, topic: str, latest_used: Mapping[str, str] | None = None) -> str:
+    """Expand one normalized topic while preserving catalog ordering and row format."""
+    groups = topic_groups([*snapshot.project, *snapshot.global_], latest_used)
+    group = next((group for group in groups if topic_key(group.name) == topic_key(topic)), None)
+    if group is None:
+        names = ", ".join(group.name for group in groups[:30]) or "none"
+        return f"No entries for topic {_json(topic)}. Available topics (up to 30): {names}."
+    items = _ordered_items(group.items, latest_used)
+    items.sort(key=lambda item: item.type != "intent")
+    header = f"Topic: {group.name} · {len(items)} entries\n"
+    return _bounded_listing(items, header, "", TOPIC_TOKEN_BUDGET)
+
+
+def _bounded_listing(items: Sequence[CatalogItem], header: str, footer: str, budget_tokens: int) -> str:
+    tokenizer = MixedLanguageTokenizer()
+    budget = budget_tokens * TOKEN_UNITS_PER_TOKEN
+    lines = [render_catalog_line(item) for item in items]
+    units = tokenizer.count_token_units(header + footer) + sum(tokenizer.count_token_units(line) for line in lines)
+    total = len(lines)
+    while True:
+        notice = f"{total - len(lines)} more not listed.\n" if len(lines) < total else ""
+        if units + tokenizer.count_token_units(notice) <= budget:
+            return header + "".join(lines) + notice + footer
+        if not lines:
+            return header + notice + footer
+        units -= tokenizer.count_token_units(lines.pop())
+
+
+def render_in_use(items: Sequence[CatalogItem]) -> str | None:
+    """Offer pre-compaction reads as reminders to re-read, in the supplied recency order."""
+    if not items:
+        return None
+    header = (
+        "<memory_in_use>\n"
+        "Entries this session read with memory_read before the conversation was compacted, most recent first. "
+        "Read an entry again with memory_read before relying on it.\n"
+    )
+    return _bounded_listing(items, header, "</memory_in_use>", IN_USE_TOKEN_BUDGET)
+
+
 def _json(text: str) -> str:
     return json.dumps(text, ensure_ascii=False)
 
@@ -114,6 +415,8 @@ def render_saved(outcome: SaveOutcome) -> str:
         action = "Restored" if outcome.restored else ("Saved" if outcome.status == "created" else "Updated")
         first = f"{action} {identity}."
     lines = [first, f"Title: {outcome.title}"]
+    if outcome.topic is not None:
+        lines.append(f"Topic: {outcome.topic}")
     if outcome.applies_when is not None:
         lines.append(f"Applies when: {outcome.applies_when}")
     lines.extend(f"User's words: {_json(quote.text)}" for quote in outcome.quotes)
@@ -214,7 +517,10 @@ class _EntryText:
     def __init__(self, stored: StoredMemory) -> None:
         entry = stored.entry
         self.header = f"{entry.ref} · {entry.type} · version {stored.version}"
+        if stored.archived:
+            self.header += " · archived"
         self.title = _Field(entry.title)
+        self.topic = entry.topic
         self.applies = _Field(entry.applies_when) if entry.applies_when is not None else None
         self.body = _Field(entry.body)
         writers = {"model": "the model", "user": "the user", "extraction": "extraction"}
@@ -261,6 +567,8 @@ class _EntryText:
 
     def render(self) -> str:
         lines = [self.header, "Title: " + self.title.render()]
+        if self.topic is not None:
+            lines.append("Topic: " + self.topic)
         if self.status is not None:
             lines.append("Status: " + self.status)
         if self.withdrawal is not None and not self.withdrawal.omitted:
@@ -357,7 +665,13 @@ def render_entry_with_completeness(stored: StoredMemory) -> tuple[str, bool]:
 
 
 def _search_fields(entry: MemoryEntry) -> list[str]:
-    fields = [entry.title, entry.applies_when or "", entry.body, *(quote.text for quote in entry.quotes)]
+    fields = [
+        entry.title,
+        entry.topic or "",
+        entry.applies_when or "",
+        entry.body,
+        *(quote.text for quote in entry.quotes),
+    ]
     if entry.context is not None:
         fields.append(entry.context.text)
     for item in entry.evidence:
@@ -400,7 +714,8 @@ def render_search(page: SearchPage) -> str:
     terms = _normalize(page.query).split()[:MAX_SEARCH_TERMS]
     for stored in page.entries:
         entry = stored.entry
-        lines.append(f"- {entry.ref} {entry.type} — {_single_line(entry.title)} · {_snippet(entry, terms)}")
+        archived = " · archived" if stored.archived else ""
+        lines.append(f"- {entry.ref} {entry.type} — {_single_line(entry.title)}{archived} · {_snippet(entry, terms)}")
     lines.append(
         "No more results."
         if page.next_cursor is None

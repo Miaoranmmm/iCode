@@ -72,6 +72,30 @@ def test_claude_nonmemory_text_and_invalid_argument_refs_are_not_review_targets(
     assert source.messages[-1].kind == "tool_result"
 
 
+def test_claude_read_set_comes_only_from_memory_read_call_arguments(tmp_path: Path) -> None:
+    source, _ = decode_claude(
+        tmp_path,
+        [
+            claude_user("u", "Use the guidance you read."),
+            ccall("read", "u", "M", tool("a", "memory_read", {"ref": FIRST})),
+            cresult("read-result", "read", "a", SECOND),
+            ccall("search", "read-result", "M", tool("b", "memory_search", {"query": "guidance"})),
+            cresult("search-result", "search", "b", SECOND),
+            ccall(
+                "save",
+                "search-result",
+                "M",
+                tool("c", "memory_save", {"ref": "project:444444444444", "user_quotes": [{"text": "x"}]}),
+            ),
+            cresult("save-result", "save", "c", THIRD),
+            {"type": "last-prompt", "leafUuid": "save-result"},
+        ],
+    )
+    assert source is not None
+    assert source.read_refs == (FIRST,)
+    assert set(source.related_refs) == {FIRST, SECOND, THIRD, "project:444444444444"}
+
+
 @pytest.mark.parametrize("name", ["memory_read", "memory_save", "memory_forget", "memory_withdraw"])
 def test_codex_related_refs_include_calls_and_paired_memory_outputs(tmp_path: Path, name: str) -> None:
     source, _ = decode_codex(
@@ -105,3 +129,22 @@ def test_codex_related_refs_apply_turn_pairing_and_ignore_nonmemory_refs(tmp_pat
         ],
     )
     assert source is not None and source.related_refs == (FIRST, SECOND)
+
+
+def test_codex_read_set_comes_only_from_memory_read_call_arguments(tmp_path: Path) -> None:
+    source, _ = decode_codex(
+        tmp_path,
+        [
+            meta(tmp_path),
+            message("Use the guidance you read."),
+            xcall("read", "memory_read", '{"ref":"' + FIRST + '"}'),
+            xresult("read", SECOND),
+            xcall("search", "memory_search", '{"query":"guidance"}'),
+            xresult("search", THIRD),
+            xcall("save", "memory_save", '{"ref":"project:444444444444"}'),
+            xresult("save", "project:555555555555"),
+        ],
+    )
+    assert source is not None
+    assert source.read_refs == (FIRST,)
+    assert set(source.related_refs) == {FIRST, SECOND, THIRD, "project:444444444444", "project:555555555555"}

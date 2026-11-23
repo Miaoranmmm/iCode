@@ -8,6 +8,9 @@ Layout::
     <root>/projects/<project id>/<id>.md
     <root>/projects/<project id>/project.json   # where the project was, for display
 
+An archived entry moves to the scope's ``archive/<id>.md``; it leaves catalog,
+listing, search caps and review, while ``get`` and ``search`` still find it.
+
 Each scope directory has a ``.lock`` that every writer holds for the whole
 check-and-write; reads take no lock because files are replaced atomically. A
 version is the first 16 hex digits of the file's SHA-256, so a hand edit
@@ -34,6 +37,7 @@ import yaml
 
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_regular_binary
 from chrys.foundation.util.lock import FileLock
+from chrys.service.memory.render import render_entry_with_completeness
 from chrys.service.memory.storage.layout import scope_directory
 from chrys.service.memory.storage.store import (
     ENTRY_ID_RE,
@@ -49,6 +53,7 @@ from chrys.service.memory.storage.store import (
     SEARCH_PAGE_SIZE,
     WRITERS,
     CatalogItem,
+    ConsolidateResult,
     Context,
     CreateResult,
     Evidence,
@@ -81,6 +86,7 @@ logger = logging.getLogger(__name__)
 LOCK_TIMEOUT_SECONDS: Final = 5.0
 _ENTRY_SUFFIX: Final = ".md"
 _PROJECT_FILE: Final = "project.json"
+_ARCHIVE_DIR: Final = "archive"
 _FIELDS: Final = (
     "schema",
     "id",
@@ -97,6 +103,7 @@ _FIELDS: Final = (
     "status",
     "status_basis",
     "merged_from",
+    "topic",
 )
 
 
@@ -110,6 +117,10 @@ class FileMemoryStore:
     def __init__(self, root: Path) -> None:
         self._root = root
 
+    @property
+    def root(self) -> Path:
+        return self._root
+
     # -- reads ---------------------------------------------------------------
 
     async def list_entries(self, scope: MemoryScope) -> list[StoredMemory]:
@@ -118,7 +129,18 @@ class FileMemoryStore:
 
     async def get(self, scope: MemoryScope, ref: str) -> StoredMemory:
         name = _ref_name(scope, ref)
-        return await _run(lambda: _read_stored(self._scope_dir(scope) / f"{name}{_ENTRY_SUFFIX}", scope.scope, ref))
+        directory = self._scope_dir(scope)
+
+        def read() -> StoredMemory:
+            try:
+                return _read_stored(directory / f"{name}{_ENTRY_SUFFIX}", scope.scope, ref)
+            except MemoryInputRejected as error:
+                if error.kind != "memory_not_found":
+                    raise
+                archived = _read_stored(directory / _ARCHIVE_DIR / f"{name}{_ENTRY_SUFFIX}", scope.scope, ref)
+                return replace(archived, archived=True)
+
+        return await _run(read)
 
     async def read_version_bytes(self, scope: MemoryScope, ref: str, version: str) -> bytes:
         """Return the exact original bytes only while their stored version matches."""
@@ -140,7 +162,8 @@ class FileMemoryStore:
         def scan_all() -> list[StoredMemory]:
             found: list[StoredMemory] = []
             for each in scopes:
-                valid, _ = _scan(self._scope_dir(each), each.scope)
+                directory = self._scope_dir(each)
+                valid, _ = _scan(directory, each.scope)
                 if len(valid) > MAX_ENTRIES_PER_SCOPE:
                     raise MemoryOperationError(
                         "memory_full",
@@ -148,6 +171,8 @@ class FileMemoryStore:
                         "too many to search; delete some first.",
                     )
                 found.extend(stored for stored in valid if stored.entry.status is None)
+                archived, _ = _scan(directory / _ARCHIVE_DIR, each.scope, archived=True)
+                found.extend(stored for stored in archived if stored.entry.status is None)
             return found
 
         ranked = _rank(await _run(scan_all), query)
@@ -163,6 +188,9 @@ class FileMemoryStore:
                 title=stored.entry.title,
                 applies_when=stored.entry.applies_when,
                 updated=stored.entry.updated,
+                topic=stored.entry.topic,
+                created=stored.entry.created,
+                merged_from=stored.entry.merged_from,
             )
             for stored in await self.list_entries(scope)
             if stored.entry.status is None
@@ -184,10 +212,12 @@ class FileMemoryStore:
         validate_draft(draft, scope=scope.scope)
         return await _run(lambda: self._create(scope, draft))
 
-    async def update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+    async def update(
+        self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool = False
+    ) -> str:
         name = _ref_name(scope, ref)
         validate_draft(draft, scope=scope.scope)
-        return await _run(lambda: self._update(scope, name, ref, version, draft))
+        return await _run(lambda: self._update(scope, name, ref, version, draft, keep_updated=keep_updated))
 
     async def delete(self, scope: MemoryScope, ref: str, version: str) -> None:
         name = _ref_name(scope, ref)
@@ -211,6 +241,38 @@ class FileMemoryStore:
             lambda: self._merge(scope, keep_name, keep_ref, keep_version, drop_name, drop_ref, drop_version, keep_draft)
         )
 
+    async def consolidate(
+        self,
+        scope: MemoryScope,
+        keep_ref: str,
+        keep_version: str,
+        others: tuple[tuple[str, str], ...],
+        keep_draft: MemoryEntryDraft,
+        *,
+        updated: str | None = None,
+    ) -> ConsolidateResult:
+        names = [(_ref_name(scope, keep_ref), keep_ref, keep_version)]
+        names.extend((_ref_name(scope, ref), ref, version) for ref, version in others)
+        if not others or len({name for name, *_ in names}) != len(names):
+            raise MemoryInputRejected("memory_invalid_input", "A consolidation needs distinct other entries.")
+        validate_draft(keep_draft, scope=scope.scope)
+        if updated is not None and not (updated.endswith("Z") and is_zoned_timestamp(updated)):
+            raise MemoryInputRejected("memory_invalid_input", "updated must be a UTC timestamp ending in Z.")
+        return await _run(lambda: self._consolidate(scope, names, keep_draft, updated=updated))
+
+    async def archive(self, scope: MemoryScope, ref: str, version: str) -> None:
+        name = _ref_name(scope, ref)
+        await _run(lambda: self._archive(scope, name, ref, version))
+
+    async def restore(self, scope: MemoryScope, ref: str) -> None:
+        name = _ref_name(scope, ref)
+        await _run(lambda: self._restore(scope, name, ref))
+
+    async def restore_and_update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+        name = _ref_name(scope, ref)
+        validate_draft(draft, scope=scope.scope)
+        return await _run(lambda: self._restore_and_update(scope, name, ref, version, draft))
+
     # -- transactions (run in a worker thread, under the scope's lock) ------
 
     def _create(self, scope: MemoryScope, draft: MemoryEntryDraft) -> CreateResult:
@@ -222,7 +284,11 @@ class FileMemoryStore:
             for stored in valid:
                 if payload_key(scope.scope, stored.entry.draft()) == key:
                     return CreateResult(
-                        ref=stored.entry.ref, version=stored.version, created=False, status=stored.entry.status
+                        ref=stored.entry.ref,
+                        version=stored.version,
+                        created=False,
+                        status=stored.entry.status,
+                        topic=stored.entry.topic,
                     )
             if len(valid) >= MAX_ENTRIES_PER_SCOPE:
                 raise MemoryOperationError(
@@ -237,7 +303,9 @@ class FileMemoryStore:
             self._describe_project(scope, directory)
             return CreateResult(ref=entry.ref, version=_version(data), created=True, status=entry.status)
 
-    def _update(self, scope: MemoryScope, name: str, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+    def _update(
+        self, scope: MemoryScope, name: str, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool
+    ) -> str:
         directory = self._scope_dir(scope)
         path = directory / f"{name}{_ENTRY_SUFFIX}"
         _require_directory(directory, ref)
@@ -246,7 +314,8 @@ class FileMemoryStore:
             _check_version(ref, current.version, version)
             if draft.type != current.entry.type:
                 raise MemoryInputRejected("memory_invalid_input", "An entry's type cannot change.")
-            entry = replace(current.entry, updated=_now(), **_draft_fields(draft))
+            updated = current.entry.updated if keep_updated else _now()
+            entry = replace(current.entry, updated=updated, **_draft_fields(draft))
             data = _encode(entry)
             atomic_write_owner_only_bytes(path, data, create_parents=False)
             self._describe_project(scope, directory)
@@ -261,6 +330,62 @@ class FileMemoryStore:
             data = _read_bytes(path, ref)
             _check_version(ref, _version(data), version)
             path.unlink()
+
+    def _archive(self, scope: MemoryScope, name: str, ref: str, version: str) -> None:
+        directory = self._scope_dir(scope)
+        path = directory / f"{name}{_ENTRY_SUFFIX}"
+        archive_dir = directory / _ARCHIVE_DIR
+        _require_directory(directory, ref)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            data = _read_bytes(path, ref)
+            _check_version(ref, _version(data), version)
+            if archive_dir.is_symlink():
+                raise MemoryOperationError("memory_store_unavailable", "The memory archive is not a directory.")
+            archive_dir.mkdir(mode=0o700, exist_ok=True)
+            path.replace(archive_dir / f"{name}{_ENTRY_SUFFIX}")
+
+    def _restore(self, scope: MemoryScope, name: str, ref: str) -> None:
+        directory = self._scope_dir(scope)
+        archived = directory / _ARCHIVE_DIR / f"{name}{_ENTRY_SUFFIX}"
+        target = directory / f"{name}{_ENTRY_SUFFIX}"
+        _require_directory(directory, ref)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            _read_bytes(archived, ref)
+            if target.exists():
+                raise MemoryOperationError("memory_store_unavailable", f"{ref} is already active.")
+            archived.replace(target)
+
+    def _restore_and_update(
+        self, scope: MemoryScope, name: str, ref: str, version: str, draft: MemoryEntryDraft
+    ) -> str:
+        directory = self._scope_dir(scope)
+        archived = directory / _ARCHIVE_DIR / f"{name}{_ENTRY_SUFFIX}"
+        target = directory / f"{name}{_ENTRY_SUFFIX}"
+        _require_directory(directory, ref)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            current = _read_stored(archived, scope.scope, ref)
+            _check_version(ref, current.version, version)
+            if target.exists():
+                raise MemoryOperationError("memory_store_unavailable", f"{ref} is already active.")
+            if draft.type != current.entry.type:
+                raise MemoryInputRejected("memory_invalid_input", "An entry's type cannot change.")
+            entry = replace(current.entry, updated=_now(), **_draft_fields(draft))
+            data = _encode(entry)
+            # The archived bytes stay authoritative until the new content has
+            # been published. The secure writer removes its target on failure.
+            atomic_write_owner_only_bytes(target, data, create_parents=False)
+            try:
+                # A manual editor does not honor the advisory scope lock.
+                _check_version(ref, _version(_read_bytes(archived, ref)), version)
+                archived.unlink()
+            except FileNotFoundError:
+                pass  # A manual deletion already reached the committed end state.
+            except BaseException:
+                # Roll back within the same scope lock, before reporting failure.
+                target.unlink()
+                raise
+            self._describe_project(scope, directory)
+            return _version(data)
 
     def _merge(
         self,
@@ -306,6 +431,62 @@ class FileMemoryStore:
             except OSError:
                 return MergeResult(version, deleted=False)
             return MergeResult(version, deleted=True)
+
+    def _consolidate(
+        self,
+        scope: MemoryScope,
+        targets: list[tuple[str, str, str]],
+        keep_draft: MemoryEntryDraft,
+        *,
+        updated: str | None,
+    ) -> ConsolidateResult:
+        """Write the kept entry, then unlink the others, each rechecked against its bytes."""
+        keep_name, keep_ref, keep_version = targets[0]
+        directory = self._scope_dir(scope)
+        keep_path = directory / f"{keep_name}{_ENTRY_SUFFIX}"
+        _require_directory(directory, keep_ref)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            kept = _read_stored(keep_path, scope.scope, keep_ref)
+            _check_version(keep_ref, kept.version, keep_version)
+            dropped: list[tuple[str, str, Path]] = []
+            original_updates = [kept.entry.updated]
+            for name, ref, version in targets[1:]:
+                path = directory / f"{name}{_ENTRY_SUFFIX}"
+                other = _read_stored(path, scope.scope, ref)
+                _check_version(ref, other.version, version)
+                if other.entry.type != kept.entry.type or keep_draft.type != kept.entry.type:
+                    raise MemoryInputRejected("memory_invalid_input", "Consolidated entries must have the same type.")
+                if other.entry.status is not None:
+                    raise MemoryInputRejected("memory_invalid_input", "Withdrawn entries cannot be consolidated.")
+                dropped.append((ref, version, path))
+                original_updates.append(other.entry.updated)
+            if kept.entry.status is not None:
+                raise MemoryInputRejected("memory_invalid_input", "Withdrawn entries cannot be consolidated.")
+            keep_draft = replace(keep_draft, written_by=kept.entry.written_by)
+            latest = updated if updated is not None else max(original_updates, key=datetime.fromisoformat)
+            entry = replace(kept.entry, updated=latest, **_draft_fields(keep_draft))
+            data = _encode(entry)
+            atomic_write_owner_only_bytes(keep_path, data, create_parents=False)
+            self._describe_project(scope, directory)
+            version = _version(data)
+            deleted: list[str] = []
+            remaining: list[str] = []
+            for ref, expected, path in dropped:
+                try:
+                    # A manual edit does not honor the advisory scope lock. Recheck
+                    # each victim's bytes after publishing keep before deleting it.
+                    _check_version(ref, _version(_read_bytes(path, ref)), expected)
+                    path.unlink()
+                except FileNotFoundError:
+                    deleted.append(ref)
+                except MemoryOperationError as error:
+                    # An entry already gone is the intended end state of this consolidation.
+                    (deleted if error.kind == "memory_not_found" else remaining).append(ref)
+                except OSError:
+                    remaining.append(ref)
+                else:
+                    deleted.append(ref)
+            return ConsolidateResult(version, tuple(deleted), tuple(remaining))
 
     def _describe_project(self, scope: MemoryScope, directory: Path) -> None:
         """Record where the project lives the first time it gets an entry; an existing record is kept."""
@@ -363,7 +544,9 @@ async def _run[T](work: Callable[[], T]) -> T:
 # ---------------------------------------------------------------------------
 
 
-def _scan(directory: Path, scope: ScopeName) -> tuple[list[StoredMemory], list[UnreadableMemory]]:
+def _scan(
+    directory: Path, scope: ScopeName, *, archived: bool = False
+) -> tuple[list[StoredMemory], list[UnreadableMemory]]:
     if not directory.is_dir():
         return [], []
     valid: list[StoredMemory] = []
@@ -382,7 +565,7 @@ def _scan(directory: Path, scope: ScopeName) -> tuple[list[StoredMemory], list[U
         except _Unreadable as exc:
             invalid.append(UnreadableMemory(ref=format_ref(scope, name), version=_version(data), reason=str(exc)))
             continue
-        valid.append(StoredMemory(entry=entry, version=_version(data)))
+        valid.append(StoredMemory(entry=entry, version=_version(data), archived=archived))
     return valid, invalid
 
 
@@ -463,9 +646,13 @@ def _version(data: bytes) -> str:
 
 def _unused_id(directory: Path) -> str:
     # A quarantined file keeps its name, so a new id must avoid every existing file, valid or not.
+    archived = directory / _ARCHIVE_DIR
     while True:
         candidate = secrets.token_hex(6)
-        if not (directory / f"{candidate}{_ENTRY_SUFFIX}").exists():
+        if (
+            not (directory / f"{candidate}{_ENTRY_SUFFIX}").exists()
+            and not (archived / f"{candidate}{_ENTRY_SUFFIX}").exists()
+        ):
             return candidate
 
 
@@ -486,6 +673,7 @@ def _draft_fields(draft: MemoryEntryDraft) -> dict[str, Any]:
         "status": draft.status,
         "status_basis": draft.status_basis,
         "merged_from": draft.merged_from,
+        "topic": draft.topic,
     }
 
 
@@ -505,7 +693,13 @@ def _normalize(text: str) -> str:
 
 
 def _search_text(entry: MemoryEntry) -> str:
-    parts = [entry.title, entry.applies_when or "", entry.body, *(quote.text for quote in entry.quotes)]
+    parts = [
+        entry.title,
+        entry.topic or "",
+        entry.applies_when or "",
+        entry.body,
+        *(quote.text for quote in entry.quotes),
+    ]
     if entry.context is not None:
         parts.append(entry.context.text)
     for item in entry.evidence:
@@ -572,6 +766,8 @@ def serialize_entry(entry: MemoryEntry) -> str:
         front["status_basis"] = _quote_record(entry.status_basis)
     if entry.merged_from:
         front["merged_from"] = list(entry.merged_from)
+    if entry.topic is not None:
+        front["topic"] = entry.topic
     header = yaml.dump(front, Dumper=_EntryDumper, allow_unicode=True, sort_keys=False, width=4096)
     return f"---\n{header}---\n{entry.body}\n"
 
@@ -588,6 +784,16 @@ def _encode(entry: MemoryEntry) -> bytes:
             "memory_invalid_input", f"The entry is over {MAX_ENTRY_BYTES // 1024} KiB once saved; shorten it."
         )
     return data
+
+
+def update_fits(entry: MemoryEntry, draft: MemoryEntryDraft) -> bool:
+    """Whether *entry* rewritten with *draft* could be saved here and still read back completely in one read."""
+    updated = replace(entry, **_draft_fields(draft))
+    try:
+        data = serialize_entry(updated).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return len(data) <= MAX_ENTRY_BYTES and render_entry_with_completeness(StoredMemory(updated, version=""))[1]
 
 
 def _optional(record: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -700,6 +906,7 @@ def _entry_from_front(front: dict[Any, Any], body: str, *, scope: ScopeName, nam
         status=_text(front, "status", optional=True),
         status_basis=None if status_basis is None else _source_quote(status_basis, "status_basis"),
         merged_from=tuple(_list(front, "merged_from")),
+        topic=_text(front, "topic", optional=True),
     )
 
 

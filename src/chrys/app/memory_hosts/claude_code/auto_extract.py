@@ -12,12 +12,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from chrys.app.memory_hosts.runtime_files import ensure_private_directory, private_file_lock
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
+    read_owner_verified_bounded,
     secure_open_owner_only_append,
     secure_open_owner_only_binary,
 )
@@ -28,6 +30,35 @@ RUN_LOCK_TIMEOUT_SECONDS = 2 * 60 * 60
 STATE_LOCK_TIMEOUT_SECONDS = 1
 REVIEW_CLAIM_SECONDS = 60 * 60
 REVIEW_INTERVAL_SECONDS = 24 * 60 * 60
+FAILURE_NOTICE_SECONDS = 7 * 24 * 60 * 60
+STATUS_LIMIT = 4096
+_JOB_LABELS = {"claude": "Claude Code extraction", "codex": "Codex extraction", "review": "memory review"}
+# Exits that only say the job was stopped from outside (Ctrl+C, SIGHUP, SIGTERM, e.g. at shutdown).
+_STOPPED = frozenset({130, -1, -2, -15})
+# Runs isolated from site-packages, so a job that cannot even import still leaves its exit code.
+_JOB_WRAPPER = """
+import json, os, subprocess, sys, time
+status, label, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+try:
+    code = subprocess.call(argv, stdin=subprocess.DEVNULL, creationflags=0x00000008 if os.name == "nt" else 0)
+except OSError:
+    code = 127
+temporary = status + ".tmp"
+handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    os.write(handle, json.dumps({"label": label, "exit_code": code, "finished": time.time()}).encode())
+finally:
+    os.close(handle)
+os.replace(temporary, status)
+"""
+
+
+@dataclass(frozen=True)
+class JobFailure:
+    label: str
+    exit_code: int
+    finished: float
+    log: Path
 
 
 def _state(path: Path) -> dict[str, float]:
@@ -64,7 +95,7 @@ def _launch(root: Path, key: str, host: str, source_dir: Path, project_dir: Path
             kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
-        argv = (
+        job = (
             [
                 sys.executable,
                 "-m",
@@ -93,6 +124,8 @@ def _launch(root: Path, key: str, host: str, source_dir: Path, project_dir: Path
                 "--auto-extract-lock",
             ]
         )
+        status = logs / f"{digest}.status"
+        argv = [sys.executable, "-I", "-S", "-c", _JOB_WRAPPER, str(status), _JOB_LABELS[host], *job]
         subprocess.Popen(  # noqa: S603 - fixed interpreter and modules; values are separate argv entries.
             argv,
             stdin=subprocess.DEVNULL,
@@ -105,11 +138,22 @@ def _launch(root: Path, key: str, host: str, source_dir: Path, project_dir: Path
 
 def _review_due(memory_root: Path, project_id: str, launched_at: float | None) -> bool:
     """A paused review still launches once per interval: only the child can tell whether the store changed."""
-    from chrys.app.memory_hosts.review_state import load_state
+    from chrys.app.memory_hosts.review_state import REVIEW_VERSION, WINDOW_FILL_COUNT, load_state
 
     state = load_state(memory_root, project_id)
-    since = launched_at if state.paused else state.success_at
-    return not since or not 0 <= time.time() - since < REVIEW_INTERVAL_SECONDS
+    now = time.time()
+    if state.paused:
+        return not launched_at or not 0 <= now - launched_at < REVIEW_INTERVAL_SECONDS
+    if not state.success_at or not 0 <= now - state.success_at < REVIEW_INTERVAL_SECONDS:
+        return True
+    # Enough pending entries to fill one window costs down to the claim's own hourly cooldown,
+    # until three runs in a row record nothing new or a run fails without recording any review.
+    return (
+        state.policy == REVIEW_VERSION
+        and state.failures == 0
+        and state.idle_runs < 3
+        and state.pending_count >= WINDOW_FILL_COUNT
+    )
 
 
 def maybe_start(memory_root: Path, source_dir: Path, project_dir: Path, selector: str, project_id: str) -> None:
@@ -153,6 +197,48 @@ def maybe_start(memory_root: Path, source_dir: Path, project_dir: Path, selector
             raise error
     finally:
         lock.release()
+
+
+def failed_jobs(memory_root: Path, now: float | None = None) -> tuple[JobFailure, ...]:
+    """The background jobs whose last run, within the notice window, did not finish normally."""
+    logs = memory_root / "auto-extract" / "logs"
+    current = time.time() if now is None else now
+    failures: list[JobFailure] = []
+    try:
+        paths = sorted(logs.glob("*.status"))
+    except OSError:
+        return ()
+    for path in paths:
+        try:
+            data = json.loads(read_owner_verified_bounded(path, max_bytes=STATUS_LIMIT))
+        except OSError, ValueError, RecursionError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        label, code, finished = data.get("label"), data.get("exit_code"), data.get("finished")
+        if (
+            not isinstance(label, str)
+            or isinstance(code, bool)
+            or not isinstance(code, int)
+            or isinstance(finished, bool)
+            or not isinstance(finished, (int, float))
+            or not math.isfinite(finished)
+        ):
+            continue
+        if code != 0 and code not in _STOPPED and 0 <= current - finished < FAILURE_NOTICE_SECONDS:
+            failures.append(JobFailure(label, code, float(finished), path.with_suffix(".log")))
+    return tuple(sorted(failures, key=lambda failure: failure.finished))
+
+
+def failure_notice(failures: tuple[JobFailure, ...]) -> str | None:
+    if not failures:
+        return None
+    lines = [
+        f"Memory {failure.label} failed with exit code {failure.exit_code} at "
+        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(failure.finished))}. Log: {failure.log}"
+        for failure in failures
+    ]
+    return "\n".join(lines)
 
 
 def run_locked(memory_root: Path, extract: Callable[[], int]) -> int:

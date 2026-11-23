@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import json
 import os
 import sys
@@ -13,7 +14,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
+from chrys.app.memory_hosts.claude_code.auto_extract import failed_jobs, failure_notice
 from chrys.app.memory_hosts.claude_code.conversation import catalog_visibility
+from chrys.app.memory_hosts.claude_code.in_use import in_use_items, read_memory_refs
 from chrys.app.memory_hosts.claude_code.registry import (
     SOURCE_UNAVAILABLE,
     WORKSPACE_UNAVAILABLE,
@@ -29,10 +32,12 @@ from chrys.foundation.platform import get_platform
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.memory.operations import MemoryReader
 from chrys.service.memory.project import bind_project
-from chrys.service.memory.render import WITHDRAWN_CATALOG, render_catalog
+from chrys.service.memory.render import WITHDRAWN_CATALOG, render_in_use, render_workspace_catalog
+from chrys.service.memory.rules import rules_for
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.store import MemoryOperationError, MemoryStore
 from chrys.service.memory.tuning import V0, MemoryTuning, load_active
+from chrys.service.memory.usage import usage_for
 
 STDIN_LIMIT = 2 * 1024 * 1024
 _INPUT_CHUNK = 64 * 1024
@@ -96,7 +101,7 @@ async def handle_hook(
         assistant = payload.get("last_assistant_message")
         if not isinstance(prompt_id, str) or not isinstance(assistant, str):
             return
-        target = state.last_text if state.last_text is not None else WITHDRAWN_CATALOG
+        target = state.delivered_text if state.delivered_text is not None else WITHDRAWN_CATALOG
         visible = await asyncio.to_thread(catalog_visibility, transcript_path, prompt_id, assistant, target)
         if visible is False:
             await asyncio.to_thread(registry.mark_redeliver, key, session_id)
@@ -115,11 +120,16 @@ async def handle_hook(
     except MemoryOperationError, OSError:
         project = None
         print("Memory project binding is unavailable; only global memories are available.", file=diagnostic)
-    text = render_catalog(await MemoryReader(store, project).catalog(), tuning=tuning)
+    usage = usage_for(store)
+    latest_used = (await usage.read()).latest_used if usage is not None else None
+    snapshot = await MemoryReader(store, project).catalog()
+    rule_list = rules_for(store, project)
+    rules = await rule_list.read((*snapshot.project, *snapshot.global_)) if rule_list else ()
+    text = render_workspace_catalog(snapshot, rules=rules, tuning=tuning, latest_used=latest_used)
     previous = await asyncio.to_thread(registry.read_delivery, key, session_id)
     ever_nonempty = text is not None or (previous is not None and previous.ever_nonempty)
     redeliver = await asyncio.to_thread(registry.needs_redeliver, key, session_id)
-    changed = previous is None or not previous.valid or previous.last_text != text
+    changed = previous is None or not previous.valid or previous.catalog_text != text
     outgoing: str | None = None
     if event == "SessionStart":
         outgoing = text
@@ -127,10 +137,28 @@ async def handle_hook(
             outgoing = WITHDRAWN_CATALOG
     elif changed or redeliver:
         outgoing = text if text is not None else WITHDRAWN_CATALOG if ever_nonempty else None
-    if outgoing is not None:
+    if event == "SessionStart" and payload.get("source") == "compact":
+        refs = await asyncio.to_thread(read_memory_refs, transcript_path, diagnostic)
+        in_use = render_in_use(await in_use_items(store, project, refs))
+        if in_use is not None:
+            outgoing = (outgoing or WITHDRAWN_CATALOG) + "\n" + in_use
+    notice = failure_notice(await asyncio.to_thread(failed_jobs, registry.root))
+    if notice is not None and (previous is None or previous.notice != notice):
+        # Claude Code shows systemMessage to the user; additionalContext reaches the model as plain stdout would.
+        shown: dict[str, object] = {"systemMessage": notice}
+        if outgoing is not None:
+            shown["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": outgoing}
+        output.write(json.dumps(shown, ensure_ascii=False) + "\n")
+        output.flush()
+    elif outgoing is not None:
         output.write(outgoing + "\n")
         output.flush()
-    await asyncio.to_thread(registry.write_delivery, key, DeliveryState(session_id, text, ever_nonempty))
+    delivered = outgoing if outgoing is not None else previous.delivered_text if previous is not None else None
+    await asyncio.to_thread(
+        registry.write_delivery,
+        key,
+        DeliveryState(session_id, text, ever_nonempty, delivered_text=delivered, notice=notice),
+    )
     await asyncio.to_thread(registry.clear_redeliver, key, session_id)
     if event == "UserPromptSubmit" and project is not None and auto_extract_profile is not None:
         try:
@@ -167,7 +195,12 @@ def auto_extract_profile(argv: Sequence[str] | None) -> str | None:
 
 
 def main(argv: Sequence[str] | None = None, *, process_tree: ProcessTree | None = None) -> int:
-    """Run a real hook process; captured failures always let the host continue."""
+    """Run a real hook process; captured failures always let the host continue.
+
+    Output is buffered so a failure after it was produced still delivers it, and a
+    failure before any output tells the user through Claude Code's systemMessage.
+    """
+    output = io.StringIO()
     try:
         profile = auto_extract_profile(argv)
         payload = read_input(sys.stdin.buffer)
@@ -189,14 +222,19 @@ def main(argv: Sequence[str] | None = None, *, process_tree: ProcessTree | None 
                 registry=Registry(root),
                 store=FileMemoryStore(root),
                 environ=os.environ,
-                output=sys.stdout,
+                output=output,
                 diagnostic=sys.stderr,
                 tuning=tuning,
                 auto_extract_profile=profile,
             )
         )
-    except Exception:
+    except Exception as error:
         sys.stderr.write("Memory hook is unavailable; continuing without an update.\n")
+        if not output.getvalue():
+            notice = f"Memory hook failed ({type(error).__name__}); memory may be out of date."
+            output.write(json.dumps({"systemMessage": notice}) + "\n")
+    sys.stdout.write(output.getvalue())
+    sys.stdout.flush()
     return 0
 
 

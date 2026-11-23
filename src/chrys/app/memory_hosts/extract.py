@@ -53,13 +53,15 @@ from chrys.service.memory.extraction import (
     classify_result,
     conflicting_sessions,
     material_budget,
+    profile_with_active_count,
     project_sources,
     render_prompt,
     tuned_material_profile,
 )
 from chrys.service.memory.operations import MemoryReader
 from chrys.service.memory.project import bind_project
-from chrys.service.memory.render import render_catalog
+from chrys.service.memory.render import render_catalog, render_workspace_catalog
+from chrys.service.memory.rules import rules_for
 from chrys.service.memory.storage.file_change_log import FileChangeLog
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.store import MemoryOperationError, MemoryScope
@@ -253,6 +255,7 @@ def _model_input(
             profile=material_profile,
             related_entries=review.related_entries,
             withdrawn_entries=review.withdrawn_entries,
+            read_entries=review.read_entries,
         )
         + json.dumps(extraction_tool_schemas(material_profile), ensure_ascii=False)
     )
@@ -458,11 +461,26 @@ async def run_extraction(
         )
         store = FileMemoryStore(options.memory_dir)
 
-        async def refresh_budget(sources: tuple[SourceSession, ...]) -> tuple[int, str, ReviewSnapshot]:
+        async def refresh_budget(
+            sources: tuple[SourceSession, ...],
+        ) -> tuple[int, str, ReviewSnapshot, MaterialProfile]:
             """Read the current catalog and review lists, then size the material that still fits."""
-            catalog = (
-                render_catalog(await owner.run(MemoryReader(store, project).catalog()), tuning=tuning) or EMPTY_CATALOG
+            snapshot = await owner.run(MemoryReader(store, project).catalog())
+            rules = rules_for(store, project)
+            rule_refs = (
+                await owner.run(rules.read((*snapshot.project, *snapshot.global_)))
+                if rules is not None and material_profile.capacity_guidance
+                else ()
             )
+            catalog = (
+                render_workspace_catalog(snapshot, rules=rule_refs, tuning=tuning)
+                if material_profile.capacity_guidance
+                else render_catalog(
+                    snapshot,
+                    tuning=tuning,
+                    topics=material_profile.catalog_topics,
+                )
+            ) or EMPTY_CATALOG
             _check_cancelled(owner)
             review_snapshot = (
                 await owner.run(load_review_snapshot(store, project))
@@ -471,11 +489,20 @@ async def run_extraction(
             )
             _check_cancelled(owner)
             lists = review_snapshot.lists(sources, budget_bound=True, related_limit=tuning.related_entry_cap)
-            available = _budget(effective_profile, project, catalog, references, material_profile, lists, tuning)
-            return available, catalog, review_snapshot
+            budget_profile = profile_with_active_count(material_profile, len(snapshot.project) + len(snapshot.global_))
+            available = _budget(
+                effective_profile,
+                project,
+                catalog,
+                references,
+                budget_profile,
+                lists,
+                tuning,
+            )
+            return available, catalog, review_snapshot, budget_profile
 
         phase = "catalog"
-        available, catalog, review_snapshot = await refresh_budget(selected)
+        available, catalog, review_snapshot, budget_profile = await refresh_budget(selected)
         budget = manifest.material_budget if strict and manifest is not None else available
         report.profile.update(
             material_budget=budget, oversize_selection=tuning.oversize_selection, batch_cap=tuning.batch_cap
@@ -574,7 +601,7 @@ async def run_extraction(
             # A previous batch may have changed the catalog; its complete text is
             # budgeted afresh before admitting the next batch's attempt.
             phase = "catalog"
-            available, catalog, review_snapshot = await refresh_budget(remaining)
+            available, catalog, review_snapshot, budget_profile = await refresh_budget(remaining)
             if strict and budget > available:
                 raise ExtractionError("input_budget_exceeded", "The frozen batch no longer fits the profile window.")
             if not strict:
@@ -622,7 +649,13 @@ async def run_extraction(
             summary.update(_batch_summary(batch, report.run_id, "planned"))
             review = review_snapshot.lists(batch.sources, related_limit=tuning.related_entry_cap)
             estimated_input = MixedLanguageTokenizer().count_tokens(
-                _model_input(batch, catalog, references, material_profile, review)
+                _model_input(
+                    batch,
+                    catalog,
+                    references,
+                    budget_profile,
+                    review,
+                )
             )
             summary["estimated_input_tokens"] = estimated_input
             following_batches = len(

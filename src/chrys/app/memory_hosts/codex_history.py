@@ -32,7 +32,7 @@ from chrys.foundation.platform.files import secure_open_regular_binary
 from chrys.service.memory.extraction import ScanDiagnostic, ScanResult, SessionKey, SourceSession
 from chrys.service.memory.names import is_memory_tool
 from chrys.service.memory.project import bind_project
-from chrys.service.memory.related_refs import call_refs, result_refs
+from chrys.service.memory.related_refs import call_refs, read_refs, result_refs
 from chrys.service.memory.storage.store import MemoryOperationError, MemoryScope
 from chrys.service.memory.verification import SourceKind, SourceMessage
 
@@ -347,6 +347,7 @@ def decode_codex_history(
     retained: dict[tuple[SourceKind, str | None, int], SourceMessage] = {}
     calls: dict[str, _CodexCall | None] = {}
     related: dict[str, None] = {}
+    read: dict[str, None] = {}
 
     def add(source: SourceMessage) -> None:
         retained.setdefault((source.kind, source.item, source.part), source)
@@ -397,6 +398,7 @@ def decode_codex_history(
                     raw_arguments = json.loads(raw_arguments)
             if isinstance(name, str):
                 related.update(dict.fromkeys(call_refs(name, raw_arguments)))
+                read.update(dict.fromkeys(read_refs(name, raw_arguments)))
             previous = calls.get(call_id)
             if call_id in calls and (previous is None or not previous.answered):
                 # Two unanswered declarations cannot identify an output uniquely.
@@ -434,9 +436,9 @@ def decode_codex_history(
     diagnostics.append(ScanDiagnostic("display_messages", key, len(messages)))
     if not any(message.kind == "user" for message in messages):
         return None, (*diagnostics, ScanDiagnostic("no_user_messages", key))
-    return SourceSession(key, project, snapshot.revision, tuple(messages), related_refs=tuple(related)), tuple(
-        diagnostics
-    )
+    return SourceSession(
+        key, project, snapshot.revision, tuple(messages), related_refs=tuple(related), read_refs=tuple(read)
+    ), tuple(diagnostics)
 
 
 class CodexHistoryReader:

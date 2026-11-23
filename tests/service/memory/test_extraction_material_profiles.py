@@ -13,6 +13,9 @@ from chrys.service.memory.extraction import (
     EXTRACTION_PROMPT,
     FULL_V3,
     FULL_V4,
+    FULL_V5,
+    FULL_V6,
+    FULL_V7,
     INSTRUCTIONS,
     USER_V2,
     ExtractionBatch,
@@ -79,10 +82,13 @@ def shown(batch: ExtractionBatch) -> tuple[tuple[str, int, int], ...]:
 
 
 def test_profiles_bundle_projection_permissions_and_request_contract() -> None:
-    assert DEFAULT_MATERIAL_PROFILE is FULL_V4
+    assert DEFAULT_MATERIAL_PROFILE is FULL_V7
     assert material_profile_for_versions("2", "1") is USER_V2
     assert material_profile_for_versions("3", "2") is FULL_V3
     assert material_profile_for_versions("3", "3") is FULL_V4
+    assert material_profile_for_versions("3", "4") is FULL_V5
+    assert material_profile_for_versions("3", "5") is FULL_V6
+    assert material_profile_for_versions("3", "6") is FULL_V7
     assert FULL_V4.allow_input_rejections and FULL_V4.allow_created_rewrites
     assert not USER_V2.allow_input_rejections and not USER_V2.allow_created_rewrites
     assert not FULL_V3.allow_input_rejections and not FULL_V3.allow_created_rewrites

@@ -137,8 +137,8 @@ async def test_freeze_round_trip_preserves_the_report_and_replays_the_same_batch
         manifest.render_version,
         manifest.prompt_version,
         manifest.tuning_version,
-    ) == ("full-v4", "3", "3", "v0")
-    assert saved["profile"]["material_profile"] == "full-v4"
+    ) == ("full-v7", "3", "6", "v0")
+    assert saved["profile"]["material_profile"] == "full-v7"
     replay = await run_extraction(
         ExtractionOptions(workspace.project, workspace.memory, replay=workspace.target / "manifest.json", dry_run=True),
         original_profile,
@@ -265,6 +265,7 @@ async def test_baseline_types_are_copied_without_entering_material_or_reports(
         profile: MaterialProfile = DEFAULT_MATERIAL_PROFILE,
         related_entries: str = "",
         withdrawn_entries: str = "",
+        read_entries: str = "",
     ) -> str:
         prompt = original(
             batch,
@@ -273,6 +274,7 @@ async def test_baseline_types_are_copied_without_entering_material_or_reports(
             profile=profile,
             related_entries=related_entries,
             withdrawn_entries=withdrawn_entries,
+            read_entries=read_entries,
         )
         prompts.append(prompt)
         return prompt

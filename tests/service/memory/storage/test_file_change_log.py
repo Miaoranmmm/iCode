@@ -19,7 +19,7 @@ import pytest
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.platform.process import managed_subprocess
 from chrys.service.memory.change_log import MemoryChange
-from chrys.service.memory.storage import file_change_log
+from chrys.service.memory.storage import append_log
 from chrys.service.memory.storage.file_change_log import DEFAULT_MAX_BYTES, FileChangeLog
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.layout import scope_directory
@@ -204,7 +204,7 @@ async def test_partial_os_writes_are_completed_under_the_scope_lock(
         return real_write(fd, data[:7])
 
     shadow.write = short_write
-    monkeypatch.setattr(file_change_log, "os", shadow)
+    monkeypatch.setattr(append_log, "os", shadow)
     await FileChangeLog(tmp_path).append(change(7))
     assert [row["source"] for row in await asyncio.to_thread(all_rows, tmp_path)] == ["full-conversation-id-7"]
 
@@ -213,10 +213,13 @@ async def test_failed_partial_append_rolls_back_before_later_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await FileChangeLog(tmp_path).append(change(1))
+    path = scope_directory(tmp_path, GLOBAL_SCOPE) / "changes.jsonl"
+    before = await asyncio.to_thread(path.read_bytes)
     shadow = ModuleType("os")
     shadow.__dict__.update(vars(os))
     real_write = os.write
     writes = 0
+    sync_sizes: list[int] = []
 
     def failed_write(fd: int, data: bytes) -> int:
         nonlocal writes
@@ -226,11 +229,56 @@ async def test_failed_partial_append_rolls_back_before_later_record(
         raise OSError("test write failure")
 
     shadow.write = failed_write
+
+    def synced(fd: int) -> None:
+        sync_sizes.append(os.fstat(fd).st_size)
+        os.fsync(fd)
+
+    shadow.fsync = synced
     with monkeypatch.context() as patch:
-        patch.setattr(file_change_log, "os", shadow)
+        patch.setattr(append_log, "os", shadow)
         with pytest.raises(OSError, match="test write failure"):
             await FileChangeLog(tmp_path).append(change(2))
+    assert await asyncio.to_thread(path.read_bytes) == before
+    assert sync_sizes == [len(before)]
     await FileChangeLog(tmp_path).append(change(3))
+    assert [row["source"] for row in await asyncio.to_thread(all_rows, tmp_path)] == [
+        "full-conversation-id-1",
+        "full-conversation-id-3",
+    ]
+
+
+@pytest.mark.parametrize("torn_tail", [False, True])
+async def test_failed_fsync_rolls_back_and_syncs_original_length_before_later_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, torn_tail: bool
+) -> None:
+    log = FileChangeLog(tmp_path)
+    await log.append(change(1))
+    path = scope_directory(tmp_path, GLOBAL_SCOPE) / "changes.jsonl"
+    before = await asyncio.to_thread(path.read_bytes)
+    if torn_tail:
+        before += b'{"unfinished":'
+        await asyncio.to_thread(plant_owner_only_bytes, path, b'{"unfinished":')
+    shadow = ModuleType("os")
+    shadow.__dict__.update(vars(os))
+    sync_sizes: list[int] = []
+
+    def fail_first_sync(fd: int) -> None:
+        sync_sizes.append(os.fstat(fd).st_size)
+        if len(sync_sizes) == 1:
+            raise OSError("test fsync failure")
+        os.fsync(fd)
+
+    shadow.fsync = fail_first_sync
+    with monkeypatch.context() as patch:
+        patch.setattr(append_log, "os", shadow)
+        with pytest.raises(OSError, match="test fsync failure"):
+            await log.append(change(2))
+    assert len(sync_sizes) == 2
+    assert sync_sizes[0] > len(before)
+    assert sync_sizes[1] == len(before)
+    assert await asyncio.to_thread(path.read_bytes) == before
+    await log.append(change(3))
     assert [row["source"] for row in await asyncio.to_thread(all_rows, tmp_path)] == [
         "full-conversation-id-1",
         "full-conversation-id-3",
@@ -243,7 +291,7 @@ async def test_cancellation_propagates_while_thread_keeps_transaction_owned(
     entered = threading.Event()
     release = threading.Event()
     finished = threading.Event()
-    real_write_all = file_change_log._write_all
+    real_write_all = append_log._write_all
 
     def held_write(fd: int, payload: bytes) -> None:
         entered.set()
@@ -254,7 +302,7 @@ async def test_cancellation_propagates_while_thread_keeps_transaction_owned(
         finally:
             finished.set()
 
-    monkeypatch.setattr(file_change_log, "_write_all", held_write)
+    monkeypatch.setattr(append_log, "_write_all", held_write)
     task = asyncio.create_task(FileChangeLog(tmp_path).append(change(1)))
     try:
         await wait_for(entered.is_set, timeout=ENGINE_TURN_TIMEOUT)

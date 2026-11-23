@@ -50,12 +50,14 @@ def test_full_v3_request_bytes_stay_frozen() -> None:
 def test_new_extraction_schema_accepts_engineering_without_file_evidence() -> None:
     schemas = extraction_tool_schemas()
     assert {schema["name"] for schema in schemas} == {
+        "memory_catalog",
         "memory_search",
         "memory_read",
         "memory_save",
         "memory_withdraw",
         "memory_merge",
         "memory_note_conflict",
+        "memory_feedback",
     }
     save = next(schema for schema in schemas if schema["name"] == "memory_save")["parameters"]
     assert save["properties"]["type"]["enum"] == ["intent", "engineering"]
@@ -249,6 +251,16 @@ async def test_profile_writer_rejects_disallowed_type_or_file_after_schema_is_by
     assert await store.list_entries(PROJECT) == [] and log.changes == []
 
 
+def test_default_profile_is_full_v7_and_frozen_pairs_still_resolve() -> None:
+    assert core.DEFAULT_MATERIAL_PROFILE is core.FULL_V7
+    assert core.material_profile_for_versions("3", "6") is core.FULL_V7
+    assert core.material_profile_for_versions("3", "5") is core.FULL_V6
+    assert core.material_profile_for_versions("3", "3") is core.FULL_V4
+    assert core.material_profile_for_versions("3", "4") is core.FULL_V5
+    assert core.material_profile_for_versions("2", "1") is core.USER_V2
+    assert core.material_profile_for_versions("3", "2") is core.FULL_V3
+
+
 @pytest.mark.parametrize("versions", [("2", "2"), ("3", "1"), ("4", "2")])
 def test_manifest_rejects_unknown_profile_pairs(tmp_path: Path, versions: tuple[str, str]) -> None:
     raw = json.loads((FIXTURE / "manifest.json").read_text(encoding="utf-8"))
@@ -260,7 +272,7 @@ def test_manifest_rejects_unknown_profile_pairs(tmp_path: Path, versions: tuple[
     assert caught.value.kind == "invalid_replay"
 
 
-@pytest.mark.parametrize("profile_name", ["USER_V2", "FULL_V3", "FULL_V4"])
+@pytest.mark.parametrize("profile_name", ["USER_V2", "FULL_V3", "FULL_V4", "FULL_V5", "FULL_V6"])
 def test_preflight_counts_the_same_profile_instructions_prompt_and_schema(
     monkeypatch: pytest.MonkeyPatch, profile_name: str
 ) -> None:

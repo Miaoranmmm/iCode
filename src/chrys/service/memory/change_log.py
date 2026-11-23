@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 
 from .storage.store import MemoryScope, MemoryType, WrittenBy
 
-ChangeOperation = Literal["create", "update", "withdraw", "restore", "merge", "delete"]
+ChangeOperation = Literal["create", "update", "withdraw", "restore", "merge", "delete", "archive"]
 
 
 @dataclass(frozen=True, slots=True)

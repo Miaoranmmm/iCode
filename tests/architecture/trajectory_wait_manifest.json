@@ -5093,14 +5093,23 @@
         ["awaitable", "await self._store.create(scope, draft)", "unresolved"],
         ["wrapper", "await self._append_change(scope, result.ref, draft.type, 'create', self._written_by, None, result.version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"],
         ["queue", "await self._store.get(scope, request.ref)", "unresolved"],
-        ["wrapper", "await self._draft(request, view, current=entry.draft(), title_only=title_only, restoring=restoring, occurrences=occurrences)", "unresolved", "chrys.service.memory.operations.MemoryWriter._draft"],
+        ["wrapper", "await self._draft(request, view, current=entry, title_only=title_only, restoring=restoring, occurrences=occurrences)", "unresolved", "chrys.service.memory.operations.MemoryWriter._draft"],
+        ["awaitable", "await self._store.restore_and_update(scope, request.ref, version, draft)", "unresolved"],
         ["awaitable", "await self._store.update(scope, request.ref, version, draft)", "unresolved"],
-        ["wrapper", "await self._append_change(scope, request.ref, draft.type, 'restore' if restoring else 'update', self._written_by, version, updated_version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
+        ["wrapper", "await self._append_change(scope, request.ref, draft.type, 'restore' if restoring or current.archived else 'update', self._written_by, version, updated_version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
       ],
       "MemoryWriter.withdraw": [
         ["queue", "await self._store.get(scope, ref)", "unresolved"],
-        ["awaitable", "await self._store.update(scope, ref, version, draft)", "unresolved"],
+        ["awaitable", "await self._store.update(scope, ref, version, draft, keep_updated=True)", "unresolved"],
         ["wrapper", "await self._append_change(scope, ref, draft.type, 'withdraw', self._written_by, version, updated_version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
+      ]
+    },
+    "chrys.service.memory.rules": {
+      "RuleList.read": [
+        ["thread_pool", "await asyncio.to_thread(self._read)", "unresolved"]
+      ],
+      "RuleList.replace": [
+        ["thread_pool", "await asyncio.to_thread(self._replace, tuple(dict.fromkeys(refs)))", "unresolved"]
       ]
     },
     "chrys.service.memory.storage.file_change_log": {
@@ -5109,8 +5118,14 @@
       ]
     },
     "chrys.service.memory.storage.file_store": {
+      "FileMemoryStore.archive": [
+        ["wrapper", "await _run(lambda: self._archive(scope, name, ref, version))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
       "FileMemoryStore.catalog": [
         ["wrapper", "await self.list_entries(scope)", "unresolved", "chrys.service.memory.storage.file_store.FileMemoryStore.list_entries"]
+      ],
+      "FileMemoryStore.consolidate": [
+        ["wrapper", "await _run(lambda: self._consolidate(scope, names, keep_draft, updated=updated))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.create": [
         ["wrapper", "await _run(lambda: self._create(scope, draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
@@ -5119,7 +5134,7 @@
         ["wrapper", "await _run(lambda: self._delete(scope, name, ref, version))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.get": [
-        ["wrapper", "await _run(lambda: _read_stored(self._scope_dir(scope) / f'{name}{_ENTRY_SUFFIX}', scope.scope, ref))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+        ["wrapper", "await _run(read)", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.list_entries": [
         ["wrapper", "await _run(lambda: _scan(self._scope_dir(scope), scope.scope))", "unresolved", "chrys.service.memory.storage.file_store._run"]
@@ -5133,6 +5148,12 @@
       "FileMemoryStore.read_version_bytes": [
         ["wrapper", "await _run(read)", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
+      "FileMemoryStore.restore": [
+        ["wrapper", "await _run(lambda: self._restore(scope, name, ref))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
+      "FileMemoryStore.restore_and_update": [
+        ["wrapper", "await _run(lambda: self._restore_and_update(scope, name, ref, version, draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
       "FileMemoryStore.search": [
         ["wrapper", "await _run(scan_all)", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
@@ -5140,10 +5161,22 @@
         ["wrapper", "await _run(lambda: _scan(self._scope_dir(scope), scope.scope))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.update": [
-        ["wrapper", "await _run(lambda: self._update(scope, name, ref, version, draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+        ["wrapper", "await _run(lambda: self._update(scope, name, ref, version, draft, keep_updated=keep_updated))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "_run": [
         ["thread_pool", "await asyncio.to_thread(work)", "unresolved"]
+      ]
+    },
+    "chrys.service.memory.usage": {
+      "UsageLog.carry": [
+        ["wrapper", "await self.read()", "unresolved", "chrys.service.memory.usage.UsageLog.read"],
+        ["wrapper", "await self.record(records)", "unresolved", "chrys.service.memory.usage.UsageLog.record"]
+      ],
+      "UsageLog.read": [
+        ["thread_pool", "await asyncio.to_thread(self._read)", "unresolved"]
+      ],
+      "UsageLog.record": [
+        ["thread_pool", "await asyncio.to_thread(self._append, tuple(records))", "unresolved"]
       ]
     },
     "chrys.service.memory.verification": {

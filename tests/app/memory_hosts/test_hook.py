@@ -14,10 +14,19 @@ import pytest
 
 from chrys.app.memory_hosts.claude_code import hook
 from chrys.app.memory_hosts.claude_code.registry import DeliveryState, HostKey, ProcessInfo, Registry
+from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.memory.operations import MemoryReader
-from chrys.service.memory.render import WITHDRAWN_CATALOG, render_catalog
+from chrys.service.memory.render import WITHDRAWN_CATALOG, render_workspace_catalog
+from chrys.service.memory.rules import RuleList
 from chrys.service.memory.storage.file_store import FileMemoryStore
-from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryEntryDraft, MemoryOperationError, Quote
+from chrys.service.memory.storage.store import (
+    GLOBAL_SCOPE,
+    MemoryEntryDraft,
+    MemoryOperationError,
+    MemoryScope,
+    Quote,
+    ReferenceEvidence,
+)
 from tests.support.secure_files import plant_owner_only_bytes
 
 KEY = HostKey(20, 17)
@@ -87,7 +96,7 @@ class Harness:
                 ),
             )
         )
-        result = render_catalog(asyncio.run(MemoryReader(self.store, None).catalog()))
+        result = render_workspace_catalog(asyncio.run(MemoryReader(self.store, None).catalog()))
         assert result is not None
         return result
 
@@ -164,7 +173,9 @@ def test_session_start_forces_nonempty_catalog_without_writing_registration(harn
 )
 def test_empty_session_start_uses_source_rule(harness: Harness, source: str, expected: str) -> None:
     assert harness.invoke("SessionStart", source) == expected
-    assert harness.registry.read_delivery(KEY, "full-session-id") == DeliveryState("full-session-id", None, False)
+    assert harness.registry.read_delivery(KEY, "full-session-id") == DeliveryState(
+        "full-session-id", None, False, delivered_text=expected.removesuffix("\n") or None
+    )
 
 
 def test_unknown_session_start_does_not_touch_binding_or_delivery(harness: Harness) -> None:
@@ -250,6 +261,42 @@ def test_store_failure_cannot_withdraw_or_clear_flag(harness: Harness, monkeypat
     assert harness.registry.read_delivery(KEY, "full-session-id") == DeliveryState("full-session-id", "old", True)
 
 
+def test_hook_reads_project_rule_list_and_skips_archived_global_rule(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = MemoryScope("project", "0123456789abcdef")
+    monkeypatch.setattr(hook, "bind_project", lambda cwd: project)
+    saved = asyncio.run(
+        harness.store.create(
+            GLOBAL_SCOPE,
+            MemoryEntryDraft(
+                "engineering",
+                "Check durable state",
+                "Check it.",
+                "model",
+                evidence=(ReferenceEvidence("state guide"),),
+                topic="State",
+            ),
+        )
+    )
+    asyncio.run(
+        harness.store.create(
+            project,
+            MemoryEntryDraft(
+                "engineering", "A new finding", "A finding.", "model", evidence=(ReferenceEvidence("finding guide"),)
+            ),
+        )
+    )
+    asyncio.run(RuleList(harness.store.root, project).replace((saved.ref,), {saved.ref}))
+    text = harness.invoke("UserPromptSubmit")
+    assert f"Rules that apply across tasks:\n- {saved.ref} engineering — Check durable state\n" in text
+    assert "New since the last review:" in text and "- State · 1 entries" in text
+    asyncio.run(harness.store.archive(GLOBAL_SCOPE, saved.ref, saved.version))
+    text = harness.invoke("UserPromptSubmit")
+    assert "Rules that apply across tasks:" not in text and saved.ref not in text
+    assert "New since the last review:" in text
+
+
 def test_output_is_flushed_before_delivery_baseline_is_saved(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     text = harness.seed()
     original = harness.registry.write_delivery
@@ -310,3 +357,114 @@ def test_oversized_stdin_is_fully_drained_without_json_parse() -> None:
     assert hook.read_input(stream) is None
     assert stream.tell() == len(stream.getvalue())
     assert set(stream.read_sizes) == {64 * 1024}
+
+
+def plant_job_status(
+    harness: Harness, name: str, exit_code: int, finished: float, label: str = "Claude Code extraction"
+) -> Path:
+    logs = harness.registry.root / "auto-extract" / "logs"
+    payload = json.dumps({"label": label, "exit_code": exit_code, "finished": finished}).encode("utf-8")
+    # A later run replaces the status file, as the wrapper's os.replace does.
+    atomic_write_owner_only_bytes(logs / f"{name}.status", payload)
+    return logs / f"{name}.log"
+
+
+def test_failed_job_is_shown_to_the_user_once_per_session_with_the_catalog_unchanged(harness: Harness) -> None:
+    import time
+
+    text = harness.seed()
+    log = plant_job_status(harness, "job", 1, time.time() - 60)
+    shown = json.loads(harness.invoke("UserPromptSubmit"))
+    notice = shown["systemMessage"]
+    assert notice.startswith("Memory Claude Code extraction failed with exit code 1 at ")
+    assert notice.endswith(f"Log: {log}")
+    assert shown["hookSpecificOutput"] == {"hookEventName": "UserPromptSubmit", "additionalContext": text}
+    assert harness.registry.read_delivery(KEY, "full-session-id") == DeliveryState(
+        "full-session-id", text, True, notice=notice
+    )
+    # Same failure, same session: nothing new to show and the catalog is unchanged.
+    assert harness.invoke("UserPromptSubmit") == ""
+    # A later run of the job fails again: the new failure is shown.
+    plant_job_status(harness, "job", 3, time.time())
+    assert "exit code 3" in json.loads(harness.invoke("UserPromptSubmit"))["systemMessage"]
+    # The job recovers: nothing is shown and the next failure will be shown again.
+    plant_job_status(harness, "job", 0, time.time())
+    assert harness.invoke("UserPromptSubmit") == ""
+    assert harness.registry.read_delivery(KEY, "full-session-id").notice is None
+
+
+def test_session_start_shows_the_failure_with_the_catalog(harness: Harness) -> None:
+    import time
+
+    text = harness.seed()
+    plant_job_status(harness, "review", 1, time.time(), label="memory review")
+    shown = json.loads(harness.invoke("SessionStart"))
+    assert shown["systemMessage"].startswith("Memory memory review failed with exit code 1 at ")
+    assert shown["hookSpecificOutput"] == {"hookEventName": "SessionStart", "additionalContext": text}
+
+
+def test_failure_notice_without_a_catalog_change_is_only_the_message(harness: Harness) -> None:
+    import time
+
+    text = harness.seed()
+    assert harness.invoke("UserPromptSubmit") == text + "\n"
+    plant_job_status(harness, "job", 1, time.time())
+    shown = json.loads(harness.invoke("UserPromptSubmit"))
+    assert set(shown) == {"systemMessage"}
+
+
+def test_stop_never_shows_the_notice(harness: Harness) -> None:
+    import time
+
+    harness.seed()
+    harness.invoke("UserPromptSubmit")
+    plant_job_status(harness, "job", 1, time.time())
+    assert harness.invoke("Stop") == ""
+
+
+def test_delivery_state_written_before_notices_still_reads_as_valid(harness: Harness) -> None:
+    path = harness.registry.delivery_path(KEY, "full-session-id")
+    old = {"session_id": "full-session-id", "catalog_text": "c", "delivered_text": "c", "ever_nonempty": True}
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    plant_owner_only_bytes(path, json.dumps(old).encode("utf-8"))
+    assert harness.registry.read_delivery(KEY, "full-session-id") == DeliveryState("full-session-id", "c", True)
+
+
+def test_hook_failure_before_any_output_tells_the_user(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken(stream: object) -> None:
+        raise TypeError("broken environment")
+
+    monkeypatch.setattr(hook, "read_input", broken)
+    assert hook.main([]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"systemMessage": "Memory hook failed (TypeError); memory may be out of date."}
+
+
+def test_hook_failure_after_output_keeps_the_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def late_failure(
+        payload: object,
+        *,
+        tree: object,
+        registry: object,
+        store: object,
+        environ: object,
+        output: io.StringIO,
+        diagnostic: object,
+        tuning: object,
+        auto_extract_profile: str | None,
+    ) -> None:
+        output.write("catalog\n")
+        raise OSError("delivery state")
+
+    def bootstrap(*, configure_stdio: bool, apply_patches: bool, setup_telemetry: bool, project_root: None) -> None:
+        return None
+
+    monkeypatch.setattr(hook, "read_input", lambda stream: {"hook_event_name": "UserPromptSubmit"})
+    monkeypatch.setattr(hook, "bootstrap_runtime", bootstrap)
+    monkeypatch.setattr(hook, "handle_hook", late_failure)
+    assert hook.main([]) == 0
+    assert capsys.readouterr().out == "catalog\n"

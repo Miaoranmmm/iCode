@@ -17,14 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
-from chrys.foundation.platform.files import secure_open_owner_only_append
 from chrys.foundation.util.lock import FileLock
 
+from .append_log import append_owner_only_jsonl
 from .layout import scope_directory
 
 if TYPE_CHECKING:
@@ -74,30 +73,9 @@ class FileChangeLog:
                 + "\n"
             ).encode("utf-8")
             path = directory / "changes.jsonl"
-            fd = secure_open_owner_only_append(path).fd
-            try:
-                size = os.fstat(fd).st_size
-                separator = b""
-                if size:
-                    os.lseek(fd, -1, os.SEEK_END)
-                    if os.read(fd, 1) != b"\n":
-                        separator = b"\n"
-                if size and size + len(separator) + len(payload) > self._max_bytes:
-                    os.close(fd)
-                    fd = -1
-                    path.rename(_next_archive(directory))
-                    fd = secure_open_owner_only_append(path).fd
-                    size = 0
-                    separator = b""
-                try:
-                    _write_all(fd, separator + payload)
-                    os.fsync(fd)
-                except BaseException:
-                    os.ftruncate(fd, size)
-                    raise
-            finally:
-                if fd != -1:
-                    os.close(fd)
+            append_owner_only_jsonl(
+                path, payload, max_bytes=self._max_bytes, rollover_to=lambda: _next_archive(directory)
+            )
 
 
 def _next_archive(directory: Path) -> Path:
@@ -107,12 +85,3 @@ def _next_archive(directory: Path) -> Path:
         if match is not None:
             largest = max(largest, int(match.group(1)))
     return directory / f"changes.{largest + 1}.jsonl"
-
-
-def _write_all(fd: int, payload: bytes) -> None:
-    remaining = memoryview(payload)
-    while remaining:
-        written = os.write(fd, remaining)
-        if written <= 0:
-            raise OSError("The memory change log could not be written.")
-        remaining = remaining[written:]

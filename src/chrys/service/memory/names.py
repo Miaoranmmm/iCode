@@ -16,6 +16,13 @@ MEMORY_TOOL_NAMES: Final = frozenset(
         "memory_withdraw",
         "memory_merge",
         "memory_note_conflict",
+        "memory_feedback",
+        "memory_consolidate",
+        "memory_mark_reviewed",
+        "memory_attach_file",
+        "memory_set_topic",
+        "memory_set_rules",
+        "memory_archive",
     }
 )
 

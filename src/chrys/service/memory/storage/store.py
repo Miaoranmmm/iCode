@@ -17,6 +17,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
+from chrys.service.memory.topics import topic_problems
+
 if TYPE_CHECKING:
     from chrys.service.memory.basis import BasisResult
 
@@ -51,12 +53,16 @@ QUOTE_VIAS: Final[tuple[QuoteVia, ...]] = ("message", "remember", "cli")
 MAX_TITLE: Final = 80
 MAX_APPLIES_WHEN: Final = 200
 MAX_BODY: Final = 1500
+# MAX_QUOTES and MAX_EVIDENCE are what one request may carry; an entry may store more, because
+# a consolidated entry keeps every original source. The stored caps are the anomaly guard.
 MAX_QUOTES: Final = 3
 MAX_QUOTE: Final = 500
 # A quote the user typed straight into /remember or the CLI is the whole entry, not an excerpt.
 MAX_DIRECT_QUOTE: Final = 1500
 MAX_CONTEXT: Final = 600
 MAX_EVIDENCE: Final = 6
+MAX_STORED_QUOTES: Final = 12
+MAX_STORED_EVIDENCE: Final = 16
 MAX_EXCERPT: Final = 600
 MAX_ARGS: Final = 200
 MAX_ENTRY_BYTES: Final = 16 * 1024
@@ -178,6 +184,7 @@ class MemoryEntryDraft:
     status: MemoryStatus | None = None
     status_basis: Quote | None = None
     merged_from: tuple[str, ...] = ()
+    topic: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +206,7 @@ class MemoryEntry:
     status: MemoryStatus | None = None
     status_basis: Quote | None = None
     merged_from: tuple[str, ...] = ()
+    topic: str | None = None
 
     @property
     def ref(self) -> str:
@@ -218,6 +226,7 @@ class MemoryEntry:
             status=self.status,
             status_basis=self.status_basis,
             merged_from=self.merged_from,
+            topic=self.topic,
         )
 
 
@@ -256,6 +265,7 @@ class StoredMemory:
     entry: MemoryEntry
     version: str
     basis: BasisResult | None = None
+    archived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +276,7 @@ class CreateResult:
     version: str
     created: bool
     status: MemoryStatus | None = None
+    topic: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +288,15 @@ class MergeResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ConsolidateResult:
+    """The kept entry was written; *deleted* were removed and *remaining* still exist."""
+
+    version: str
+    deleted: tuple[str, ...]
+    remaining: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class CatalogItem:
     """The fields the memory catalog shows for one entry."""
 
@@ -285,6 +305,9 @@ class CatalogItem:
     title: str
     applies_when: str | None
     updated: str
+    topic: str | None = None
+    created: str | None = None
+    merged_from: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +344,7 @@ class MemoryStore(Protocol):
     ) -> tuple[list[StoredMemory], str | None]:
         """One page of matches and the cursor of the next page, ``None`` on the last.
 
-        Covered: title, applies_when, body, quote text, context text and
+        Covered: title, topic, applies_when, body, quote text, context text and
         evidence excerpt, path and ref. A non-empty query is split into words
         and an entry matches when it contains at least one; entries containing
         all of them come first. An empty query lists everything newest first.
@@ -336,8 +359,14 @@ class MemoryStore(Protocol):
         """Store *draft* with a fresh id and timestamps, or return the identical entry already stored."""
         ...
 
-    async def update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
-        """Replace the entry's content, keeping its id, type and creation time; returns the new version."""
+    async def update(
+        self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool = False
+    ) -> str:
+        """Replace the entry's content, keeping its id, type and creation time; returns the new version.
+
+        ``keep_updated`` preserves the last content-write time for review and
+        status changes. Only main-session and extraction content writes refresh it.
+        """
         ...
 
     async def delete(self, scope: MemoryScope, ref: str, version: str) -> None:
@@ -362,7 +391,43 @@ class MemoryStore(Protocol):
         """
         ...
 
+    async def consolidate(
+        self,
+        scope: MemoryScope,
+        keep_ref: str,
+        keep_version: str,
+        others: tuple[tuple[str, str], ...],
+        keep_draft: MemoryEntryDraft,
+        *,
+        updated: str | None = None,
+    ) -> ConsolidateResult:
+        """Write the kept entry, then delete every other entry of *others* under one scope lock.
+
+        *others* pairs each ref with the version to delete. The kept entry keeps
+        its id, type, creation time and author. Its update time is *updated*, or
+        the latest original update time when omitted. *deleted* names the entries this
+        call removed (or found already gone), *remaining* those it could not
+        remove; remaining entries are never rolled back.
+        """
+        ...
+
     async def unreadable(self, scope: MemoryScope) -> list[UnreadableMemory]: ...
+
+    async def archive(self, scope: MemoryScope, ref: str, version: str) -> None:
+        """Move the active entry to the scope's archive if it is still at *version*."""
+        ...
+
+    async def restore(self, scope: MemoryScope, ref: str) -> None:
+        """Move the archived entry back to the active scope."""
+        ...
+
+    async def restore_and_update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+        """Restore an archived entry with new content in one scope transaction.
+
+        A rejected or failed write leaves the archived entry unchanged. Only
+        the committed new version becomes active.
+        """
+        ...
 
     async def location(self, scope: MemoryScope) -> str | None:
         """Where the scope's entries are kept, for display; ``None`` for a backend with no file layout."""
@@ -410,8 +475,9 @@ def draft_problems(draft: MemoryEntryDraft, *, scope: ScopeName | None = None) -
     _check_text(problems, "title", draft.title, MAX_TITLE, required=True, one_line=True)
     _check_text(problems, "applies_when", draft.applies_when, MAX_APPLIES_WHEN)
     _check_text(problems, "body", draft.body, MAX_BODY, required=True)
-    if len(draft.quotes) > MAX_QUOTES:
-        problems.append(f"at most {MAX_QUOTES} quotes")
+    problems.extend(topic_problems(draft.topic))
+    if len(draft.quotes) > MAX_STORED_QUOTES:
+        problems.append(f"at most {MAX_STORED_QUOTES} quotes")
     for index, quote in enumerate(draft.quotes):
         if quote.via not in QUOTE_VIAS:
             problems.append(f"quotes[{index}].via must be one of {', '.join(QUOTE_VIAS)}")
@@ -423,8 +489,8 @@ def draft_problems(draft: MemoryEntryDraft, *, scope: ScopeName | None = None) -
     if draft.context is not None:
         _check_text(problems, "context.text", draft.context.text, MAX_CONTEXT, required=True)
         _check_at(problems, "context.at", draft.context.at)
-    if len(draft.evidence) > MAX_EVIDENCE:
-        problems.append(f"at most {MAX_EVIDENCE} evidence items")
+    if len(draft.evidence) > MAX_STORED_EVIDENCE:
+        problems.append(f"at most {MAX_STORED_EVIDENCE} evidence items")
     for index, item in enumerate(draft.evidence):
         _evidence_problems(problems, f"evidence[{index}]", item)
     if draft.status not in (None, "withdrawn"):
@@ -552,6 +618,6 @@ def payload_key(scope: ScopeName, draft: MemoryEntryDraft) -> str:
     entry already stored.
     """
     content = asdict(draft)
-    for name in ("written_by", "status", "status_basis", "merged_from"):
+    for name in ("written_by", "status", "status_basis", "merged_from", "topic"):
         del content[name]
     return json.dumps({"scope": scope, **content}, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

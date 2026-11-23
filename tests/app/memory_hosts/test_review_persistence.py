@@ -16,6 +16,12 @@ import pytest
 
 from chrys.app.memory_hosts import review
 from chrys.app.memory_hosts.review_state import load_state
+from chrys.app.memory_hosts.schemas import (
+    ConsolidateRequest,
+    ConsolidateTarget,
+    MarkReviewedItem,
+    MarkReviewedRequest,
+)
 from chrys.foundation.util.lock import FileLock
 from chrys.service.memory.extraction import ExtractionError, ProjectRunLock
 from chrys.service.memory.storage.store import MemoryInputRejected, Quote
@@ -46,7 +52,7 @@ async def test_pre_model_failures_are_reported_and_pause_after_three(library, mo
     await library.seed()
     await library.seed()
     runner = Offline()
-    policy = replace(review.REVIEW_V1, catalog_tokens=1) if failure == "catalog" else review.REVIEW_V1
+    policy = replace(review.REVIEW_POLICY, max_output_tokens=90_000) if failure == "catalog" else review.REVIEW_POLICY
     reason = "catalog_too_large" if failure == "catalog" else "unsupported_extraction_protocol"
 
     def rejected(profile, max_output):
@@ -62,7 +68,7 @@ async def test_pre_model_failures_are_reported_and_pause_after_three(library, mo
             assert (await run(library, runner, automatic=True, policy=policy)).status == reason
         state = load_state(library.root, str(library.scope.project_id))
         assert state.failures == expected
-        assert state.snapshot == {} and state.success_at == 0
+        assert state.reviewed == {} and state.success_at == 0
     reports = [
         json.loads(path.read_text(encoding="utf-8")) for path in (library.root / "review" / "reports").rglob("*.json")
     ]
@@ -87,7 +93,7 @@ async def test_run_lock_timeout_preserves_the_holders_lock(library, monkeypatch)
     assert json.loads(report_file(library, report).read_text(encoding="utf-8"))["status"] == "run_lock_timeout"
 
 
-async def test_withdrawn_entry_is_excluded_and_cannot_be_merged(library):
+async def test_withdrawn_entry_is_excluded_and_cannot_be_consolidated(library):
     await library.seed()
     await library.seed()
     ref = await library.seed()
@@ -113,14 +119,24 @@ async def test_withdrawn_entry_is_excluded_and_cannot_be_merged(library):
             await writer.read(reader, keep.entry.ref)
             await writer.read(reader, ref)
             with pytest.raises(MemoryInputRejected):
-                await writer.merge(keep.entry.ref, keep.version, ref, version)
+                await writer.consolidate(
+                    ConsolidateRequest(
+                        keep.entry.ref,
+                        keep.version,
+                        (ConsolidateTarget(ref, version),),
+                        "Combined",
+                        body="Rewritten rule.",
+                        applies_when="All original scenarios.",
+                    )
+                )
             return result()
 
     report = await run(library, Checked())
     assert report.entry_count == 2 and report.status == "completed"
+    assert report.consolidations == []
     assert (await library.store.get(library.scope, ref)).version == version
     assert len(await library.store.list_entries(library.scope)) == 3
-    assert ref not in load_state(library.root, report.project_id).snapshot
+    assert ref not in load_state(library.root, report.project_id).reviewed
 
 
 async def test_report_and_state_writes_share_fifo_order(monkeypatch):
@@ -231,9 +247,47 @@ async def test_cancelled_write_drains_before_unlock_and_cannot_overwrite_next_ru
         if entered.is_set():
             await wait_for(finished.is_set, timeout=ENGINE_TURN_TIMEOUT)
     state = load_state(library.root, str(library.scope.project_id))
-    assert state.snapshot == {} and state.failures == 1
+    assert state.reviewed == {} and state.failures == 1
     report_path = next((library.root / "review" / "reports").rglob("*.json"))
     assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "failed"
     next_run = await run(library, Offline("failure"))
     state = load_state(library.root, next_run.project_id)
-    assert state.snapshot == {} and state.failures == 2
+    assert state.reviewed == {} and state.failures == 2
+
+
+async def test_checkpoint_writes_the_state_as_it_was_when_called(library, monkeypatch):
+    """Tool calls in one batch run concurrently; a queued write must not see a later call's records."""
+    first = await library.seed()
+    second = await library.seed()
+    entered, release = threading.Event(), threading.Event()
+    real_state = review.save_state
+    written: list[set[str]] = []
+
+    def state_write(root, project_id, state):
+        if state.reviewed and not entered.is_set():
+            entered.set()
+            if not release.wait(timeout=ENGINE_TURN_TIMEOUT):
+                raise TimeoutError("Test did not release the state write")
+        written.append(set(state.reviewed))
+        real_state(root, project_id, state)
+
+    class Concurrent:
+        async def run(self, prompt, reader, writer, policy):
+            def mark(ref, version):
+                return asyncio.create_task(
+                    writer.mark_reviewed(MarkReviewedRequest((MarkReviewedItem(ref, version, "Checked"),)))
+                )
+
+            one = mark(first, (await library.entry(first)).version)
+            await wait_for(entered.is_set, timeout=ENGINE_TURN_TIMEOUT)
+            two = mark(second, (await library.entry(second)).version)
+            await wait_for(lambda: second in writer.state.reviewed, timeout=ENGINE_TURN_TIMEOUT)
+            release.set()
+            await asyncio.gather(one, two)
+            return result("completed")
+
+    monkeypatch.setattr(review, "save_state", state_write)
+    report = await run(library, Concurrent())
+    assert report.status == "completed"
+    assert written[:2] == [{first}, {first, second}]
+    assert set(load_state(library.root, report.project_id).reviewed) == {first, second}

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_owner_only_binary
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.util.lock import FileLock
+from chrys.service.memory.limits import ACTIVE_ENTRY_TARGET
 from chrys.service.memory.storage.layout import scope_directory
 from chrys.service.memory.storage.store import MemoryScope, MemoryType
 from chrys.service.memory.verification import ConversationView, EvidenceKind, SourceKind, SourceMessage
@@ -80,6 +81,8 @@ class SourceSession:
     messages: tuple[SourceMessage, ...]
     annotations: tuple[SourceAnnotation, ...] = ()
     related_refs: tuple[str, ...] = ()
+    # Refs named in this session's memory_read calls; feedback may judge only these.
+    read_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +300,8 @@ class MaterialProfile:
     allow_input_rejections: bool = False
     allow_created_rewrites: bool = False
     describe_refs: bool = False
+    catalog_topics: bool = False
+    capacity_guidance: bool = False
 
 
 FULL_INSTRUCTIONS = (
@@ -384,8 +389,56 @@ FULL_V4 = replace(
     allow_created_rewrites=True,
     describe_refs=True,
 )
-DEFAULT_MATERIAL_PROFILE = FULL_V4
+FULL_V5_EXTRACTION_PROMPT = FULL_V4_EXTRACTION_PROMPT.replace(
+    "it only records a count.",
+    "it only records a count. read_entries lists the entries the sessions read with memory_read; judge "
+    "whether the session used each one and report every listed entry once with memory_feedback.",
+)
+FULL_V5 = replace(
+    FULL_V4,
+    name="full-v5",
+    prompt_version="4",
+    prompt=FULL_V5_EXTRACTION_PROMPT,
+    tool_names=(*FULL_V4.tool_names, "memory_feedback"),
+)
+FULL_V6 = replace(
+    FULL_V5,
+    name="full-v6",
+    prompt_version="5",
+    instructions=FULL_V5.instructions.replace(
+        "memory_search, memory_read", "memory_catalog, memory_search, memory_read", 1
+    ),
+    prompt=FULL_V5.prompt
+    + (
+        "\nGive each new entry a topic: reuse a name from the catalog's topic table when one fits, and name "
+        "a new topic only when none fits. On update, omit topic when it should stay unchanged."
+    ),
+    tool_names=(*FULL_V5.tool_names, "memory_catalog"),
+    catalog_topics=True,
+)
+FULL_V7 = replace(
+    FULL_V6,
+    name="full-v7",
+    prompt_version="6",
+    prompt=FULL_V5.prompt
+    + (
+        "\nReview assigns topics; memory_save does not accept topic in extraction. "
+        "Current active entries (project and global combined): {active_entry_count}. "
+        f"Target active entries: {ACTIVE_ENTRY_TARGET}. Above the target, prefer updating or merging existing "
+        "entries. Create an entry only when no existing entry can cover its supported content. This is a "
+        "size goal, not a prohibition on saving a necessary new entry."
+    ),
+    capacity_guidance=True,
+)
+DEFAULT_MATERIAL_PROFILE = FULL_V7
 OversizeSelection = Literal["chronological", "head_tail", "signal_first"]
+
+
+def profile_with_active_count(profile: MaterialProfile, active_entry_count: int) -> MaterialProfile:
+    """Fill only the new profile's capacity slot, leaving frozen profiles untouched."""
+    if not profile.capacity_guidance:
+        return profile
+    return replace(profile, prompt=profile.prompt.replace("{active_entry_count}", str(active_entry_count)))
 
 
 def tuned_material_profile(profile: MaterialProfile, tuning: MemoryTuning) -> MaterialProfile:
@@ -430,7 +483,7 @@ SourceIdentity = tuple[str, SourceKind, str, str | int, int]
 
 def material_profile_for_versions(render_version: str, prompt_version: str) -> MaterialProfile:
     """An unsupported pair cannot silently replay with the current behavior."""
-    for profile in (USER_V2, FULL_V3, FULL_V4):
+    for profile in (USER_V2, FULL_V3, FULL_V4, FULL_V5, FULL_V6, FULL_V7):
         if (profile.render_version, profile.prompt_version) == (render_version, prompt_version):
             return profile
     raise ExtractionError("invalid_replay", "The frozen material/prompt version pair is unsupported.")
@@ -893,8 +946,11 @@ def render_prompt(
     profile: MaterialProfile = DEFAULT_MATERIAL_PROFILE,
     related_entries: str = "",
     withdrawn_entries: str = "",
+    read_entries: str = "",
 ) -> str:
     """Only source fragments enter the view; references remain judging context."""
+    if profile.capacity_guidance and "{active_entry_count}" in profile.prompt:
+        raise ExtractionError("invalid_capacity", "Bind the active entry count before rendering extraction input.")
     rendered_references = (
         "\n".join(f'<reference name="{escape(name, quote=True)}">\n{text}\n</reference>' for name, text in references)
         or "none"
@@ -905,6 +961,8 @@ def render_prompt(
         if profile.tool_schema == "engineering"
         else ""
     )
+    if "memory_feedback" in profile.tool_names:
+        review += f"<read_entries>\n{read_entries or 'none'}\n</read_entries>\n"
     return (
         f"<extraction_task>\n{profile.prompt}\n</extraction_task>\n{catalog}\n"
         f"<reference_files>\n{rendered_references}\n</reference_files>\n"

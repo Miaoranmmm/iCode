@@ -21,6 +21,7 @@ from chrys.foundation.platform.files import (
     secure_open_owner_verified_binary,
     secure_unlink_owner_verified,
 )
+from chrys.service.memory.render import WITHDRAWN_CATALOG
 from chrys.service.memory.storage.store import MemoryOperationError
 
 WORKSPACE_UNAVAILABLE = (
@@ -134,12 +135,26 @@ def project_directory(tree: ProcessTree, key: HostKey, environ: Mapping[str, str
 
 @dataclass(frozen=True, slots=True)
 class DeliveryState:
-    """The last rendered catalog, independent of the redelivery flag."""
+    """The catalog baseline and the complete last delivery are separate facts."""
 
     session_id: str
-    last_text: str | None
+    catalog_text: str | None
     ever_nonempty: bool
     valid: bool = True
+    delivered_text: str | None = None
+    # The failure notice this session was last shown; a notice is shown once per session.
+    notice: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.delivered_text is None:
+            text = (
+                self.catalog_text
+                if self.catalog_text is not None
+                else WITHDRAWN_CATALOG
+                if self.ever_nonempty
+                else None
+            )
+            object.__setattr__(self, "delivered_text", text)
 
 
 class Registry:
@@ -201,11 +216,22 @@ class Registry:
             ever = data.get("ever_nonempty")
             if not isinstance(ever, bool):
                 return None
-            text = data.get("last_text")
-            valid = set(data) == {"session_id", "last_text", "ever_nonempty"} and (
-                text is None or isinstance(text, str)
+            text = data.get("catalog_text")
+            delivered = data.get("delivered_text")
+            notice = data.get("notice")
+            valid = set(data) - {"notice"} == {"session_id", "catalog_text", "delivered_text", "ever_nonempty"} and (
+                (text is None or isinstance(text, str))
+                and (delivered is None or isinstance(delivered, str))
+                and (notice is None or isinstance(notice, str))
             )
-            return DeliveryState(session_id, text if isinstance(text, str) else None, ever, valid)
+            return DeliveryState(
+                session_id,
+                text if isinstance(text, str) else None,
+                ever,
+                valid,
+                delivered if isinstance(delivered, str) else None,
+                notice if isinstance(notice, str) else None,
+            )
         except OSError, ValueError, TypeError, RecursionError:
             return None
 
@@ -213,8 +239,10 @@ class Registry:
         payload = _encode(
             {
                 "session_id": state.session_id,
-                "last_text": state.last_text,
+                "catalog_text": state.catalog_text,
+                "delivered_text": state.delivered_text,
                 "ever_nonempty": state.ever_nonempty,
+                **({"notice": state.notice} if state.notice is not None else {}),
             }
         )
         if len(payload) > DELIVERY_LIMIT:

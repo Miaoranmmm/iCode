@@ -14,13 +14,13 @@ import pytest
 
 from chrys.app.memory_hosts import executor_icode, review, review_state
 from chrys.app.memory_hosts.review_state import ReviewState, load_state
+from chrys.app.memory_hosts.schemas import ConsolidateRequest, ConsolidateTarget
 from chrys.foundation.platform.files import SecureFileError, atomic_write_owner_only_bytes
 from chrys.foundation.util.lock import FileLock
 from chrys.service.memory.extraction import ExtractionError
-from chrys.service.memory.storage import file_store
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.layout import scope_directory
-from chrys.service.memory.storage.store import MemoryOperationError, MergeResult
+from chrys.service.memory.storage.store import ConsolidateResult, MemoryInputRejected, MemoryOperationError
 from tests.app.memory_hosts.executor_fakes import ClientFactory, ScriptedWire, call, response
 from tests.app.memory_hosts.test_extract import PROFILE
 from tests.app.memory_hosts.test_review import Offline, run
@@ -55,7 +55,7 @@ async def test_two_projects_share_one_memory_root(library):
     assert load_state(library.root, second.project_id).success_at > 0
 
 
-async def test_cancel_native_response_never_admits_merge(library, monkeypatch):
+async def test_cancel_native_response_never_admits_consolidation(library, monkeypatch):
     await library.seed()
     await library.seed()
     a, b = await library.store.list_entries(library.scope)
@@ -72,14 +72,16 @@ async def test_cancel_native_response_never_admits_merge(library, monkeypatch):
             call("memory_read", {"ref": a.entry.ref}, "a"),
             call("memory_read", {"ref": b.entry.ref}, "b"),
             call(
-                "memory_merge",
+                "memory_consolidate",
                 {
                     "keep_ref": a.entry.ref,
                     "keep_version": a.version,
-                    "drop_ref": b.entry.ref,
-                    "drop_version": b.version,
+                    "others": [{"ref": b.entry.ref, "version": b.version}],
+                    "title": "Combined",
+                    "body": "Rewritten rule.",
+                    "applies_when": "All original scenarios.",
                 },
-                "merge",
+                "consolidate",
             ),
         )
 
@@ -99,10 +101,10 @@ async def test_cancel_native_response_never_admits_merge(library, monkeypatch):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     assert report.status == "failed" and report.counts["cancel_requested"]
-    assert not report.merges
+    assert not report.consolidations
     assert len(wire.requests) == 1 and wire.closed == 1
     assert len(await library.store.list_entries(library.scope)) == 2
-    assert load_state(library.root, report.project_id).snapshot == {}
+    assert load_state(library.root, report.project_id).reviewed == {}
 
 
 async def test_waiting_for_run_lock_is_cancellable_without_late_acquisition(library, monkeypatch):
@@ -148,23 +150,21 @@ async def test_partial_writes_do_not_reset_three_failure_pause(library, monkeypa
     await library.seed()
     attempts = 0
 
-    async def partial(store, scope, keep_ref, keep_version, drop_ref, drop_version, draft):
+    async def partial(store, scope, keep_ref, keep_version, others, keep_draft, *, updated=None):
         nonlocal attempts
         attempts += 1
-        version = await store.update(scope, keep_ref, keep_version, draft)
-        assert version != keep_version
-        return MergeResult(version, False)
+        version = await store.update(scope, keep_ref, keep_version, replace(keep_draft, title=f"Combined {attempts}"))
+        return ConsolidateResult(version, (), tuple(ref for ref, _ in others))
 
-    monkeypatch.setattr(file_store, "_now", lambda: f"2099-01-01T00:00:0{attempts}Z")
-    monkeypatch.setattr(FileMemoryStore, "merge", partial)
+    monkeypatch.setattr(FileMemoryStore, "consolidate", partial)
     for expected in (1, 2, 3):
-        report = await run(library, Offline("partial"), automatic=True)
+        report = await run(library, Offline("consolidate"), automatic=True)
         state = load_state(library.root, report.project_id)
         assert report.status == "failed" and state.failures == expected
-        assert report.merges[0].status == "partial"
-        assert state.snapshot == {}
+        assert report.consolidations[0].status == "partial"
+        assert state.reviewed != {}
     assert state.paused
-    assert (await run(library, Offline("partial"), automatic=True)).status == "paused"
+    assert (await run(library, Offline("consolidate"), automatic=True)).status == "paused"
     assert attempts == 3
     await library.seed()
     report = await run(library, Offline("failure"), automatic=True)
@@ -173,44 +173,59 @@ async def test_partial_writes_do_not_reset_three_failure_pause(library, monkeypa
     assert not state.paused and state.failures == 1
 
 
-async def test_drop_changed_after_read_is_rejected_before_report(library):
-    await library.seed()
-    await library.seed()
+async def test_target_changed_after_read_is_rejected_before_report(library):
+    first = await library.entry(await library.seed())
+    second = await library.entry(await library.seed())
 
-    class ConcurrentDrop(Offline):
+    class Concurrent(Offline):
         async def run(self, prompt, reader, writer, policy):
-            a, b = (await reader.search("", "all")).entries
-            await writer.read(reader, a.entry.ref)
-            await writer.read(reader, b.entry.ref)
+            await writer.read(reader, first.entry.ref)
+            await writer.read(reader, second.entry.ref)
             await library.store.update(
-                library.scope, b.entry.ref, b.version, replace(b.entry.draft(), title="Changed drop")
+                library.scope, second.entry.ref, second.version, replace(second.entry.draft(), title="Changed target")
             )
-            with pytest.raises(MemoryOperationError) as error:
-                await writer.merge(a.entry.ref, a.version, b.entry.ref, b.version)
-            assert error.value.kind == "memory_version_conflict"
-            assert writer.merges == []
-            assert (await library.store.get(library.scope, a.entry.ref)).version == a.version
+            with pytest.raises(MemoryInputRejected) as error:
+                await writer.consolidate(
+                    ConsolidateRequest(
+                        first.entry.ref,
+                        first.version,
+                        (ConsolidateTarget(second.entry.ref, second.version),),
+                        "Combined",
+                        body="Rewritten rule.",
+                        applies_when="All original scenarios.",
+                    )
+                )
+            assert "changed since it was read" in str(error.value)
+            assert writer.consolidations == []
+            assert (await library.store.get(library.scope, first.entry.ref)).version == first.version
             return await Offline().run(prompt, reader, writer, policy)
 
-    report = await run(library, ConcurrentDrop())
-    assert report.status == "completed" and report.merges == []
+    report = await run(library, Concurrent())
+    assert report.status == "completed" and report.consolidations == []
     assert len(await library.store.list_entries(library.scope)) == 2
 
 
-async def test_catalog_keeps_chinese_metadata_and_excludes_body(library):
+async def test_catalog_keeps_chinese_titles_and_excludes_body_and_applies_when(library):
     ref = await library.seed(body="This body must stay out of the catalog.")
     item = await library.store.get(library.scope, ref)
     version = await library.store.update(
         library.scope, ref, item.version, replace(item.entry.draft(), title="先查找再读取", applies_when="搜索代码时")
     )
-    text = review.catalog_text(tuple(await library.store.list_entries(library.scope)), (ref,))
-    assert "先查找再读取" in text and "搜索代码时" in text
-    assert "\\u5148" not in text and item.entry.body not in text
+    text = review.catalog_text(tuple(await library.store.list_entries(library.scope)))
+    assert "先查找再读取" in text and "\\u5148" not in text
+    assert item.entry.body not in text and "搜索代码时" not in text
     rows = text.split("<review_catalog>\n")[1].split("\n</review_catalog>")[0].splitlines()
     row = json.loads(rows[0])
-    assert set(row) == {"ref", "type", "scope", "title", "applies_when", "updated", "quotes", "evidence", "context"}
+    assert set(row) == {
+        "ref",
+        "type",
+        "scope",
+        "title",
+        "version",
+        "topic",
+    }
+    assert row["version"] == version and row["topic"] is None
     assert row["ref"] == ref and version
-    assert f"<changed_refs>\n{ref}\n</changed_refs>" in text
 
 
 @pytest.mark.parametrize("unsafe", ["oversized", "symlink", "version"])
@@ -250,3 +265,30 @@ def test_main_preserves_os_error_reason(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(review, "bootstrap_runtime", fail)
     assert review.main(["--project", str(tmp_path)]) == 1
     assert "denied fixture" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code"),
+    [("completed", 0), ("nothing_to_review", 0), ("completed_with_gaps", 0), ("paused", 1), ("failed", 1)],
+)
+def test_main_exit_code_marks_a_paused_review_as_failing(tmp_path, monkeypatch, capsys, status, exit_code):
+    from types import SimpleNamespace
+
+    class Registry:
+        def load_all(self) -> None:
+            return None
+
+    async def finished(project, memory_root, profile, *, automatic, instruction_files):
+        return review.ReviewReport("run", "project", status=status)
+
+    def bootstrap(*, project_root, apply_patches, setup_telemetry):
+        return SimpleNamespace(
+            loaded=SimpleNamespace(settings=SimpleNamespace(raw_http_capture=False, model_profile="p"))
+        )
+
+    monkeypatch.setattr(review, "bootstrap_runtime", bootstrap)
+    monkeypatch.setattr(review, "ModelProfileRegistry", Registry)
+    monkeypatch.setattr(review, "resolve_selectable_profile", lambda registry, selector: PROFILE)
+    monkeypatch.setattr(review, "run_review", finished)
+    assert review.main(["--project", str(tmp_path), "--memory-dir", str(tmp_path / "memory")]) == exit_code
+    assert json.loads(capsys.readouterr().out)["status"] == status

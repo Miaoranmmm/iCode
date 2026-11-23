@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +16,10 @@ from chrys.app.memory_hosts import executor_icode as module
 from chrys.app.memory_hosts.executor_icode import ICodeExecutor, extraction_tool_schemas, prepare_profile
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY, TOOL_RESULT_METADATA_KEY
 from chrys.kernel import Message
-from chrys.service.memory.extraction import FULL_V3, FULL_V4, USER_V2, ExtractionError, MaterialProfile
+from chrys.service.memory.extraction import FULL_V3, FULL_V4, USER_V2, ExtractionError, MaterialProfile, render_prompt
 from chrys.service.memory.storage.file_store import FileMemoryStore
+from chrys.service.memory.storage.store import MemoryEntryDraft, Quote
+from chrys.service.memory.usage import LEDGER_NAME, UsageLog, UsageRecord
 from tests.app.memory_hosts.executor_fakes import (
     PROJECT,
     RUN_ID,
@@ -77,12 +80,14 @@ async def test_search_save_read_done_uses_real_decoder_core_and_metadata(
     )
     names = {tool.name for tool in wire.requests[0][1]["tools"]}
     assert names == {
+        "memory_catalog",
         "memory_search",
         "memory_read",
         "memory_save",
         "memory_withdraw",
         "memory_merge",
         "memory_note_conflict",
+        "memory_feedback",
     }
     assert wire.requests[0][1]["max_tokens"] == 16_384
     assert wire.requests[0][1]["store"] is False
@@ -144,16 +149,177 @@ def test_profile_cap_copy_and_aliases_are_normalized() -> None:
 def test_extraction_schema_reuses_review_tools_and_requires_quote_sessions() -> None:
     schemas = extraction_tool_schemas()
     assert {schema["name"] for schema in schemas} == {
+        "memory_catalog",
         "memory_search",
         "memory_read",
         "memory_save",
         "memory_withdraw",
         "memory_merge",
         "memory_note_conflict",
+        "memory_feedback",
     }
     save = next(schema for schema in schemas if schema["name"] == "memory_save")
     assert save["parameters"]["properties"]["user_quotes"]["items"]["required"] == ["text", "session"]
     assert save["parameters"]["additionalProperties"] is False
+
+
+async def test_feedback_records_each_read_entry_and_its_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = FileMemoryStore(tmp_path / "memory")
+    used = await store.create(
+        PROJECT, MemoryEntryDraft("intent", "Used", "Used.", "model", quotes=(Quote("Used.", "message", SESSION),))
+    )
+    unused = await store.create(
+        PROJECT,
+        MemoryEntryDraft("intent", "Unused", "Unused.", "model", quotes=(Quote("Unused.", "message", SESSION),)),
+    )
+    wire = ScriptedWire(
+        [
+            response(
+                call(
+                    "memory_feedback",
+                    {
+                        "items": [
+                            {"ref": used.ref, "verdict": "used"},
+                            {"ref": unused.ref, "verdict": "unused"},
+                        ]
+                    },
+                )
+            ),
+            response(text="Done"),
+        ]
+    )
+    monkeypatch.setattr(module, "create_client", ClientFactory(wire))
+    result = await ICodeExecutor(prepared(), store, RecordingLog(), RUN_ID).run(batch(read_refs=(used.ref, unused.ref)))
+    assert (result.termination, result.failure_count, result.rejection_count) == ("completed", 0, 0)
+    rows = [
+        json.loads(line)
+        for line in (
+            await asyncio.to_thread((tmp_path / "memory" / LEDGER_NAME).read_text, encoding="utf-8")
+        ).splitlines()
+    ]
+    assert [(row["ref"], row["version"], row["verdict"], row["source"]) for row in rows] == [
+        (used.ref, used.version, "used", RUN_ID),
+        (unused.ref, unused.version, "unused", RUN_ID),
+    ]
+
+
+async def test_the_read_set_reaches_the_prompt_only_for_profiles_with_feedback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = FileMemoryStore(tmp_path / "memory")
+    stored = await store.create(
+        PROJECT, MemoryEntryDraft("intent", "Read", "Read.", "model", quotes=(Quote("Read.", "message", SESSION),))
+    )
+    wire = ScriptedWire([response(text="Done")])
+    monkeypatch.setattr(module, "create_client", ClientFactory(wire))
+    await ICodeExecutor(prepared(), store, RecordingLog(), RUN_ID).run(batch(read_refs=(stored.ref,)))
+    sent = "".join(
+        content.text or "" for message in wire.requests[0][0] for content in message.contents if content.type == "text"
+    )
+    assert f"<read_entries>\n- {stored.ref}\n</read_entries>" in sent
+    frozen = render_prompt(batch(read_refs=(stored.ref,)), "", profile=FULL_V4, read_entries=f"- {stored.ref}")
+    assert "<read_entries>" not in frozen
+
+
+async def test_feedback_for_an_entry_outside_the_read_set_is_rejected_and_the_run_finishes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = FileMemoryStore(tmp_path / "memory")
+    stored = await store.create(
+        PROJECT,
+        MemoryEntryDraft("intent", "Unread", "Unread.", "model", quotes=(Quote("Unread.", "message", SESSION),)),
+    )
+    wire = ScriptedWire(
+        [
+            response(call("memory_feedback", {"items": [{"ref": stored.ref, "verdict": "used"}]})),
+            response(text="Done"),
+        ]
+    )
+    monkeypatch.setattr(module, "create_client", ClientFactory(wire))
+    result = await ICodeExecutor(prepared(), store, RecordingLog(), RUN_ID).run(batch())
+    assert (result.termination, result.failure_count, result.rejection_count) == ("completed", 0, 1)
+    assert not await asyncio.to_thread((tmp_path / "memory" / LEDGER_NAME).exists)
+
+
+async def test_feedback_ledger_write_failure_keeps_the_run_successful(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = FileMemoryStore(tmp_path / "memory")
+    stored = await store.create(
+        PROJECT, MemoryEntryDraft("intent", "Used", "Used.", "model", quotes=(Quote("Used.", "message", SESSION),))
+    )
+    ledger_path = tmp_path / "memory" / LEDGER_NAME
+    await asyncio.to_thread(ledger_path.mkdir, parents=True)
+    wire = ScriptedWire(
+        [
+            response(call("memory_feedback", {"items": [{"ref": stored.ref, "verdict": "used"}]})),
+            response(text="Done"),
+        ]
+    )
+    monkeypatch.setattr(module, "create_client", ClientFactory(wire))
+    result = await ICodeExecutor(prepared(), store, RecordingLog(), RUN_ID).run(batch(read_refs=(stored.ref,)))
+    assert (result.termination, result.failure_count, result.rejection_count) == ("completed", 0, 0)
+    assert await asyncio.to_thread(ledger_path.is_dir)
+
+
+async def test_a_used_feedback_verdict_restores_an_archived_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = FileMemoryStore(tmp_path / "memory")
+    stored = await store.create(
+        PROJECT, MemoryEntryDraft("intent", "Used", "Used.", "model", quotes=(Quote("Used.", "message", SESSION),))
+    )
+    await store.archive(PROJECT, stored.ref, stored.version)
+    assert (await store.get(PROJECT, stored.ref)).archived is True
+    wire = ScriptedWire(
+        [
+            response(call("memory_feedback", {"items": [{"ref": stored.ref, "verdict": "used"}]})),
+            response(text="Done"),
+        ]
+    )
+    monkeypatch.setattr(module, "create_client", ClientFactory(wire))
+    result = await ICodeExecutor(prepared(), store, RecordingLog(), RUN_ID).run(batch(read_refs=(stored.ref,)))
+    assert (result.termination, result.failure_count) == ("completed", 0)
+    assert (await store.get(PROJECT, stored.ref)).archived is False
+    assert stored.ref in (await UsageLog(tmp_path / "memory").read()).used_refs
+
+
+async def test_merge_gives_the_kept_entry_the_dropped_entrys_used_moment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = FileMemoryStore(tmp_path / "memory")
+    keep = await store.create(
+        PROJECT, MemoryEntryDraft("intent", "Kept", "Kept.", "model", quotes=(Quote("Kept.", "message", SESSION),))
+    )
+    drop = await store.create(
+        PROJECT,
+        MemoryEntryDraft("intent", "Dropped", "Dropped.", "model", quotes=(Quote("Dropped.", "message", SESSION),)),
+    )
+    used_at = "2026-11-02T00:00:00Z"
+    await UsageLog(tmp_path / "memory").record([UsageRecord(drop.ref, drop.version, "used", used_at, "s")])
+    wire = ScriptedWire(
+        [
+            response(
+                call(
+                    "memory_merge",
+                    {
+                        "keep_ref": keep.ref,
+                        "keep_version": keep.version,
+                        "drop_ref": drop.ref,
+                        "drop_version": drop.version,
+                    },
+                )
+            ),
+            response(text="Done"),
+        ]
+    )
+    monkeypatch.setattr(module, "create_client", ClientFactory(wire))
+    result = await ICodeExecutor(prepared(), store, RecordingLog(), RUN_ID).run(batch())
+    assert (result.termination, result.merged_count, result.failure_count) == ("completed", 1, 0)
+    ledger = await UsageLog(tmp_path / "memory").read()
+    assert ledger.latest_used[keep.ref] == used_at
 
 
 @pytest.mark.parametrize(

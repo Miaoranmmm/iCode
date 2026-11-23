@@ -139,11 +139,19 @@ def test_real_main_without_claude_ancestor_does_not_register(environment: Enviro
     assert not (environment.root / "hosts").exists()
 
 
-@pytest.mark.parametrize("payload", [b"not-json", b"[]", b'{"hook_event_name":"UserPromptSubmit"}'])
-def test_actual_hook_bad_input_is_nonblocking(environment: Environment, payload: bytes) -> None:
+def hook_failure_notice(error: str) -> str:
+    return json.dumps({"systemMessage": f"Memory hook failed ({error}); memory may be out of date."}) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("payload", "failure"),
+    [(b"not-json", "JSONDecodeError"), (b"[]", "ValueError"), (b'{"hook_event_name":"UserPromptSubmit"}', None)],
+)
+def test_actual_hook_bad_input_is_nonblocking(environment: Environment, payload: bytes, failure: str | None) -> None:
     result = environment.run(payload, fixture_host=False)
     assert result.returncode == 0
-    assert result.stdout == ""
+    # Input the hook cannot parse is a failure the user is told about; incomplete input is not.
+    assert result.stdout == ("" if failure is None else hook_failure_notice(failure))
     assert result.stderr
     assert not (environment.root / "hosts").exists()
 
@@ -244,7 +252,9 @@ def test_real_main_drains_stdin_before_bootstrap_failure(environment: Environmen
     )
     report = environment.workspace / "stdin-report.json"
     result = environment.run(payload, fixture_host=True, bootstrap_report=report)
-    assert result == ChildResult(0, "", "Memory hook is unavailable; continuing without an update.\n")
+    assert result == ChildResult(
+        0, hook_failure_notice("RuntimeError"), "Memory hook is unavailable; continuing without an update.\n"
+    )
     assert json.loads(report.read_text(encoding="utf-8")) == {"bytes_read": len(payload), "eof": True}
     assert not (environment.root / "hosts").exists()
 

@@ -305,10 +305,12 @@ class FailingStore(FileMemoryStore):
             raise self.error
         return await super().create(scope, draft)
 
-    async def update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+    async def update(
+        self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool = False
+    ) -> str:
         if self.failed_operation == "update":
             raise self.error
-        return await super().update(scope, ref, version, draft)
+        return await super().update(scope, ref, version, draft, keep_updated=keep_updated)
 
     async def delete(self, scope: MemoryScope, ref: str, version: str) -> None:
         if self.failed_operation == "delete":

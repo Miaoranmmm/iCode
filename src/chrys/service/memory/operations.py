@@ -9,10 +9,11 @@ import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from chrys.service.memory.basis import check_basis
 from chrys.service.memory.change_log import ChangeLog, ChangeOperation, MemoryChange
+from chrys.service.memory.storage.file_store import update_fits
 from chrys.service.memory.storage.store import (
     GLOBAL_SCOPE,
     MAX_APPLIES_WHEN,
@@ -21,6 +22,8 @@ from chrys.service.memory.storage.store import (
     MAX_EVIDENCE,
     MAX_QUOTE,
     MAX_QUOTES,
+    MAX_STORED_EVIDENCE,
+    MAX_STORED_QUOTES,
     MAX_TITLE,
     MEMORY_TYPES,
     SCOPE_NAMES,
@@ -28,6 +31,7 @@ from chrys.service.memory.storage.store import (
     Context,
     Evidence,
     FileEvidence,
+    MemoryEntry,
     MemoryEntryDraft,
     MemoryInputRejected,
     MemoryOperationError,
@@ -44,6 +48,7 @@ from chrys.service.memory.storage.store import (
     parse_ref,
     utc_text,
 )
+from chrys.service.memory.topics import topic_problems
 from chrys.service.memory.verification import (
     EVIDENCE_KINDS,
     ConversationView,
@@ -96,6 +101,7 @@ class SaveRequest:
     context_quote: str | None = None
     context_candidate: str | None = None
     context_session: str | None = None
+    topic: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +119,7 @@ class SaveOutcome:
     context: Context | None = None
     entry_status: MemoryStatus | None = None
     restored: bool = False
+    topic: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,7 +249,7 @@ class MemoryWriter:
                 result.ref,
                 result.version,
                 "created" if result.created else "existing",
-                draft,
+                draft if result.created else replace(draft, topic=result.topic),
                 entry_status=result.status,
             )
 
@@ -260,7 +267,7 @@ class MemoryWriter:
         restoring = entry.status == "withdrawn"
         occurrences: list[SourceMessage] = []
         draft = await self._draft(
-            request, view, current=entry.draft(), title_only=title_only, restoring=restoring, occurrences=occurrences
+            request, view, current=entry, title_only=title_only, restoring=restoring, occurrences=occurrences
         )
         if restoring:
             if entry.status_basis is None or not any(
@@ -290,8 +297,11 @@ class MemoryWriter:
                     "for engineering. Alternatively, change only the title while keeping body and "
                     "applies_when unchanged, or keep the existing entry and abandon this change.",
                 )
-        updated_version = await self._store.update(scope, request.ref, version, draft)
-        if restoring:
+        if current.archived:
+            updated_version = await self._store.restore_and_update(scope, request.ref, version, draft)
+        else:
+            updated_version = await self._store.update(scope, request.ref, version, draft)
+        if restoring or current.archived:
             self._created_versions.pop(request.ref, None)
         elif can_rewrite_created:
             self._created_versions[request.ref] = updated_version
@@ -299,13 +309,13 @@ class MemoryWriter:
             scope,
             request.ref,
             draft.type,
-            "restore" if restoring else "update",
+            "restore" if restoring or current.archived else "update",
             # The change log records who acted; the entry's written_by stays its content author.
             self._written_by,
             version,
             updated_version,
         )
-        return _save_outcome(request.ref, updated_version, "updated", draft, restored=restoring)
+        return _save_outcome(request.ref, updated_version, "updated", draft, restored=restoring or current.archived)
 
     def _can_rewrite_created(self, ref: str, version: str) -> bool:
         if ref not in self._created_versions:
@@ -321,7 +331,7 @@ class MemoryWriter:
         request: SaveRequest,
         view: ConversationView,
         *,
-        current: MemoryEntryDraft | None = None,
+        current: MemoryEntry | None = None,
         title_only: bool = False,
         restoring: bool = False,
         occurrences: list[SourceMessage] | None = None,
@@ -330,22 +340,30 @@ class MemoryWriter:
 
         New entries start without omitted sources. Ordinary substantive updates
         require their type's sources and clear omitted optional context; restore
-        additionally needs freshly verified user words after the withdrawal.
+        additionally needs freshly verified user words after the withdrawal. An
+        entry that stores more sources than one request may carry only ever grows:
+        its request's sources append to the stored ones, because it cannot carry
+        them back. Such an entry must stay storable and readable in one read.
         """
         old_quotes = current.quotes if current is not None else ()
         old_evidence = current.evidence if current is not None else ()
         old_context = current.context if current is not None else None
+        # Above the request cap a replacement list cannot carry every stored source.
+        append_quotes = current is not None and len(old_quotes) > MAX_QUOTES
+        append_evidence = current is not None and len(old_evidence) > MAX_EVIDENCE
         quotes: tuple[Quote, ...] = ()
         evidence: tuple[Evidence, ...] = ()
         context: Context | None = None
         failures: list[SourceFailure] = []
         if request.user_quotes is not None:
             try:
-                quotes = verify_quotes(
+                verified_quotes = verify_quotes(
                     request.user_quotes, view, stored=old_quotes, view_first=restoring, occurrences=occurrences
                 )
             except SourceVerificationError as error:
                 failures.extend(error.failures)
+            else:
+                quotes = union_in_order(old_quotes, verified_quotes) if append_quotes else verified_quotes
         elif title_only or restoring:
             quotes = old_quotes
         elif request.type == "intent":
@@ -354,7 +372,7 @@ class MemoryWriter:
             )
         if request.evidence is not None:
             try:
-                evidence = await verify_evidence(
+                verified_evidence = await verify_evidence(
                     request.evidence,
                     view,
                     stored=old_evidence,
@@ -365,6 +383,12 @@ class MemoryWriter:
                 )
             except SourceVerificationError as error:
                 failures.extend(error.failures)
+            else:
+                evidence = (
+                    union_in_order(without_replaced_files(old_evidence, verified_evidence), verified_evidence)
+                    if append_evidence
+                    else verified_evidence
+                )
         elif title_only or restoring:
             evidence = old_evidence
         elif request.type == "engineering":
@@ -391,7 +415,7 @@ class MemoryWriter:
         written_by = (
             current.written_by if current is not None and title_only and unchanged_sources else self._written_by
         )
-        return MemoryEntryDraft(
+        draft = MemoryEntryDraft(
             request.type,
             request.title,
             request.body,
@@ -403,11 +427,16 @@ class MemoryWriter:
             status=current.status if current is not None else None,
             status_basis=current.status_basis if current is not None else None,
             merged_from=current.merged_from if current is not None else (),
+            topic=request.topic if request.topic is not None else (current.topic if current is not None else None),
         )
+        if current is not None and (append_quotes or append_evidence):
+            _check_appended_entry(current, draft)
+        return draft
 
     async def withdraw(self, ref: str, version: str, user_quote: QuoteClaim, view: ConversationView) -> WithdrawOutcome:
         scope = _scope_for_ref(ref, self._project)
         current = await self._store.get(scope, ref)
+        _reject_archived(ref, current)
         _check_version(ref, current.version, version)
         if current.entry.status == "withdrawn":
             raise MemoryInputRejected("memory_invalid_input", "This entry is already withdrawn.")
@@ -415,7 +444,7 @@ class MemoryWriter:
         if basis.at is None:
             raise MemoryInputRejected("memory_invalid_input", "Withdrawing an entry needs a timestamped user message.")
         draft = replace(current.entry.draft(), status="withdrawn", status_basis=basis)
-        updated_version = await self._store.update(scope, ref, version, draft)
+        updated_version = await self._store.update(scope, ref, version, draft, keep_updated=True)
         self._created_versions.pop(ref, None)
         await self._append_change(scope, ref, draft.type, "withdraw", self._written_by, version, updated_version)
         return WithdrawOutcome(ref, updated_version, draft.title, basis)
@@ -434,8 +463,8 @@ class MemoryWriter:
             raise MemoryInputRejected("memory_invalid_input", "Merged entries must have the same type.")
         if keep.entry.status is not None or drop.entry.status is not None:
             raise MemoryInputRejected("memory_invalid_input", "Withdrawn entries cannot be merged.")
-        quotes = _union(keep.entry.quotes, drop.entry.quotes)
-        evidence = _union(keep.entry.evidence, drop.entry.evidence)
+        quotes = union_in_order(keep.entry.quotes, drop.entry.quotes)
+        evidence = union_in_order(without_replaced_files(keep.entry.evidence, drop.entry.evidence), drop.entry.evidence)
         if len(quotes) > MAX_QUOTES or len(evidence) > MAX_EVIDENCE:
             raise MemoryInputRejected(
                 "memory_invalid_input",
@@ -450,7 +479,7 @@ class MemoryWriter:
             quotes=quotes,
             evidence=evidence,
             context=context if context is not None else drop.entry.context,
-            merged_from=_union(keep.entry.merged_from, (drop_ref,)),
+            merged_from=union_in_order(union_in_order(keep.entry.merged_from, drop.entry.merged_from), (drop_ref,)),
         )
         result = await self._store.merge(scope, keep_ref, keep_version, drop_ref, drop_version, draft)
         self._created_versions.pop(keep_ref, None)
@@ -475,6 +504,7 @@ class MemoryWriter:
             problems.append(f"{user_quote.field}.session is required in batch mode")
         _raise_invalid(problems)
         current = await self._store.get(scope, ref)
+        _reject_archived(ref, current)
         _check_version(ref, current.version, version)
         verify_quotes((user_quote,), view)
         await self._store.delete(scope, ref, version)
@@ -560,6 +590,7 @@ def _validate_request(
         problems.append("title must be one line")
     _text_problems(problems, "body", request.body, MAX_BODY, required=True)
     _text_problems(problems, "applies_when", request.applies_when, MAX_APPLIES_WHEN)
+    problems.extend(topic_problems(request.topic))
     if request.user_quotes is not None:
         if not 1 <= len(request.user_quotes) <= MAX_QUOTES:
             problems.append(f"user_quotes must be omitted or contain 1-{MAX_QUOTES} quotes")
@@ -608,6 +639,28 @@ def _check_version(ref: str, actual: str, expected: str) -> None:
         )
 
 
+def _reject_archived(ref: str, stored: StoredMemory) -> None:
+    if stored.archived:
+        raise MemoryInputRejected(
+            "memory_invalid_input",
+            f"{ref} is archived and cannot be changed. A used memory_feedback verdict restores it; "
+            "read it again after it is restored.",
+        )
+
+
+APPENDED_SOURCES_FULL: Final = "This entry's sources are full; save the new information as a new entry instead."
+
+
+def _check_appended_entry(entry: MemoryEntry, draft: MemoryEntryDraft) -> None:
+    """An entry that only appends sources must stay storable and readable in one read."""
+    if (
+        len(draft.quotes) > MAX_STORED_QUOTES
+        or len(draft.evidence) > MAX_STORED_EVIDENCE
+        or not update_fits(entry, draft)
+    ):
+        raise MemoryInputRejected("memory_invalid_input", APPENDED_SOURCES_FULL)
+
+
 def _save_outcome(
     ref: str,
     version: str,
@@ -629,6 +682,7 @@ def _save_outcome(
         context=draft.context,
         entry_status=entry_status if entry_status is not None else draft.status,
         restored=restored,
+        topic=draft.topic,
     )
 
 
@@ -646,12 +700,22 @@ def _after_withdrawal(message: SourceMessage, basis: Quote, view: ConversationVi
     return datetime.fromisoformat(message.at) > datetime.fromisoformat(basis.at)
 
 
-def _union[T](first: tuple[T, ...], second: tuple[T, ...]) -> tuple[T, ...]:
+def union_in_order[T](first: tuple[T, ...], second: tuple[T, ...]) -> tuple[T, ...]:
     result: list[T] = []
     for item in (*first, *second):
         if item not in result:
             result.append(item)
     return tuple(result)
+
+
+def without_replaced_files(stored: tuple[Evidence, ...], captured: tuple[Evidence, ...]) -> tuple[Evidence, ...]:
+    """Drop stored file evidence that a newer capture of the same project file replaces."""
+    replaced = {(item.project, item.path) for item in captured if isinstance(item, FileEvidence)}
+    if not replaced:
+        return stored
+    return tuple(
+        item for item in stored if not (isinstance(item, FileEvidence) and (item.project, item.path) in replaced)
+    )
 
 
 def _quote_basis(quote: Quote) -> tuple[str, str, str | None, str | None]:

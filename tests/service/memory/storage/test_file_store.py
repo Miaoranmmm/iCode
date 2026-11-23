@@ -13,10 +13,13 @@ from pathlib import Path
 import pytest
 
 from chrys.foundation.util.lock import FileLock
+from chrys.service.memory.operations import MemoryWriter, SearchPage
+from chrys.service.memory.render import render_entry, render_search
 from chrys.service.memory.storage import file_store
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.store import (
     GLOBAL_SCOPE,
+    MAX_STORED_QUOTES,
     Context,
     FileEvidence,
     MemoryEntryDraft,
@@ -26,6 +29,7 @@ from chrys.service.memory.storage.store import (
     ReferenceEvidence,
     ToolResultEvidence,
 )
+from chrys.service.memory.verification import ConversationView, QuoteClaim, SourceMessage
 
 PROJECT = MemoryScope("project", "5e1f0c9a7b2d4e61", root="/work/shop-installer", anchor="git")
 OTHER_PROJECT = MemoryScope("project", "0123456789abcdef", root="/work/other", anchor="dir")
@@ -271,7 +275,10 @@ async def test_an_entry_too_large_to_store_is_refused(store: FileMemoryStore, ro
         ({"quotes": ()}, "quotes"),
         ({"quotes": (Quote(text="x" * 501, via="message", session="s"),)}, "quotes[0].text"),
         ({"quotes": (Quote(text="no session", via="message"),)}, "session"),
-        ({"quotes": tuple(Quote(text=f"q{i}", via="message", session="s") for i in range(4))}, "quotes"),
+        (
+            {"quotes": tuple(Quote(text=f"q{i}", via="message", session="s") for i in range(MAX_STORED_QUOTES + 1))},
+            "quotes",
+        ),
     ],
 )
 async def test_drafts_that_break_the_schema_are_refused(
@@ -679,3 +686,48 @@ async def test_a_draft_timestamp_in_another_zone_is_refused_so_rereads_match(sto
     quote = Quote(text="以后都用中文回答", via="message", session="s", at="2026-11-03T08:00:00.123+08:00")
     error = await expect_error("memory_invalid_input", store.create(PROJECT, intent(quotes=(quote,))))
     assert "UTC" in error.message
+
+
+async def test_archive_hides_an_entry_from_active_views_but_keeps_it_readable(
+    store: FileMemoryStore, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await store.create(PROJECT, intent())
+    monkeypatch.setattr(file_store, "MAX_ENTRIES_PER_SCOPE", 1)
+    await store.archive(PROJECT, created.ref, created.version)
+    assert await store.list_entries(PROJECT) == []
+    assert await store.catalog(PROJECT) == []
+    assert (project_dir(root) / "archive" / f"{created.ref.partition(':')[2]}.md").is_file()
+    archived = await store.get(PROJECT, created.ref)
+    assert archived.archived is True and "archived" in render_entry(archived)
+    page, _ = await store.search(PROJECT, "回答")
+    assert [(item.entry.ref, item.archived) for item in page] == [(created.ref, True)]
+    assert "· archived" in render_search(SearchPage("回答", tuple(page), None))
+    # An archived entry does not count against the active cap.
+    replacement = await store.create(PROJECT, intent(title="新的规则", body="新的规则。"))
+    assert replacement.created is True
+    await store.restore(PROJECT, created.ref)
+    restored = await store.get(PROJECT, created.ref)
+    assert restored.archived is False and restored.version == created.version
+
+
+async def test_archive_rechecks_the_version_and_restore_needs_an_archived_entry(
+    store: FileMemoryStore,
+) -> None:
+    created = await store.create(PROJECT, intent())
+    await expect_error("memory_version_conflict", store.archive(PROJECT, created.ref, "0" * 16))
+    await expect_error("memory_not_found", store.restore(PROJECT, created.ref))
+
+
+async def test_forget_and_withdraw_refuse_an_archived_entry(store: FileMemoryStore) -> None:
+    created = await store.create(PROJECT, intent())
+    await store.archive(PROJECT, created.ref, created.version)
+    writer = MemoryWriter(store, PROJECT, "model")
+    view = ConversationView((SourceMessage("s", 1, ("以后都用中文回答",), at="2026-11-13T12:00:00Z"),), None)
+    claim = QuoteClaim("user_quote", "candidate", "以后都用中文回答", session="s")
+    calls = (
+        writer.forget(created.ref, created.version, claim, view),
+        writer.withdraw(created.ref, created.version, claim, view),
+    )
+    for call in calls:
+        error = await expect_error("memory_invalid_input", call)
+        assert "archived" in error.message and "read it again" in error.message

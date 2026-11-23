@@ -358,7 +358,9 @@ class CursorStore:
     async def create(self, scope: MemoryScope, draft: MemoryEntryDraft) -> CreateResult:
         raise NotImplementedError
 
-    async def update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+    async def update(
+        self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool = False
+    ) -> str:
         raise NotImplementedError
 
     async def delete(self, scope: MemoryScope, ref: str, version: str) -> None:

@@ -294,9 +294,9 @@ def decode_claude_history(
     diagnostics.append(ScanDiagnostic("display_messages", key, len(messages)))
     if not any(message.kind == "user" for message in messages):
         return None, (*diagnostics, ScanDiagnostic("no_user_messages", key))
-    return SourceSession(key, project, snapshot.revision, messages, annotations, collection.related_refs), tuple(
-        diagnostics
-    )
+    return SourceSession(
+        key, project, snapshot.revision, messages, annotations, collection.related_refs, collection.read_refs
+    ), tuple(diagnostics)
 
 
 class ClaudeHistoryReader:

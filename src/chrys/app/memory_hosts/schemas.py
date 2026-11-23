@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from mcp.types import Tool
 
@@ -24,6 +24,7 @@ from chrys.service.memory.storage.store import (
     MemoryInputRejected,
     MemoryOperationError,
 )
+from chrys.service.memory.topics import MAX_TOPIC_CHARS, topic_problems
 from chrys.service.memory.verification import (
     EvidenceClaim,
     FileClaim,
@@ -74,8 +75,54 @@ MERGE_DESCRIPTION = (
     "stored sources without loss. Read both entries first; at most three quotes and six evidence items may remain."
 )
 NOTE_CONFLICT_DESCRIPTION = "Count a conflict you cannot resolve between two entries. Leave both entries unchanged."
-EXTRACTION_ONLY_TOOL_NAMES = MEMORY_TOOL_NAMES & {"memory_merge", "memory_note_conflict"}
+CONSOLIDATE_DESCRIPTION = (
+    "Consolidate one to three other active entries of the kept entry's type and scope into it. Write the new "
+    "title, body and applies_when, preserving every original rule's conditions, negations and scope. Code keeps "
+    "the union of quotes and evidence and deletes the others. Read every entry first. Never for contradictory entries. "
+    "The kept entry is recorded as reviewed automatically."
+)
+MARK_REVIEWED_DESCRIPTION = (
+    "Record that you examined these entries at these exact versions, each with a one-line disposition. Only "
+    "entries read completely in this run at an unchanged version are recorded; any other rejects the whole call."
+)
+ATTACH_FILE_DESCRIPTION = (
+    "Record project files that confirm an engineering finding as its file sources. The entry's text stays "
+    "unchanged. Use it only after reading the files."
+)
+SET_TOPIC_DESCRIPTION = (
+    "Set one topic for these active entries at their exact versions. Reuse an existing topic name when it "
+    "fits. Every version is checked before any entry is changed. Topic changes preserve existing review "
+    "status; examine entries and use memory_mark_reviewed to record a review."
+)
+_TOPIC_DESCRIPTION = (
+    "Required when creating an entry: a short noun phrase (at most 24 characters) naming the broad area this "
+    "entry is about, e.g. a feature, component or way of working; the library keeps about 20 topics. Reuse a "
+    "topic listed in the memory catalog when one fits; name a new one only when none does. On update, omit "
+    "it to keep the current topic."
+)
+FEEDBACK_DESCRIPTION = (
+    "Judge entries this session read with memory_read: report for each whether the session actually used it."
+)
+EXTRACTION_ONLY_TOOL_NAMES = MEMORY_TOOL_NAMES & {
+    "memory_merge",
+    "memory_note_conflict",
+    "memory_consolidate",
+    "memory_mark_reviewed",
+    "memory_attach_file",
+    "memory_set_topic",
+    "memory_set_rules",
+    "memory_archive",
+    "memory_feedback",
+}
 READ_ONLY_TOOL_NAMES = MEMORY_TOOL_NAMES & {"memory_read", "memory_search", "memory_catalog"}
+
+MAX_CONSOLIDATE_OTHERS = 3
+MAX_ATTACH_PATHS = 4
+MAX_REVIEW_ITEMS = 100
+MAX_DISPOSITION = 200
+MAX_FEEDBACK_ITEMS = 20
+MAX_TOPIC_ENTRIES = 50
+FeedbackVerdict = Literal["used", "unused"]
 
 CATALOG_DESCRIPTION = "List saved memories for this project and global scope. Read an entry before relying on it."
 _INTENT_SCOPE_DESCRIPTION = (
@@ -137,6 +184,8 @@ def tool_definitions(
     review: bool = False,
     created_rewrites: bool = False,
     describe_refs: bool = False,
+    feedback: bool = False,
+    topic: bool = False,
 ) -> list[Tool]:
     """Fresh schema objects prevent a caller from mutating later listings."""
     quote = _object(
@@ -224,6 +273,11 @@ def tool_definitions(
             ),
         )
     save["dependentRequired"] = {"ref": ["version"], "version": ["ref"]}
+    if topic:
+        save["properties"]["topic"] = {
+            **_string(_TOPIC_DESCRIPTION, limit=MAX_TOPIC_CHARS, minimum=1),
+            "not": {"pattern": r"[\r\n]"},
+        }
     if not intent_only:
         save["dependentRequired"].update(context_candidate=["context_quote"], context_session=["context_quote"])
     tools = [
@@ -244,7 +298,11 @@ def tool_definitions(
                 ("query",),
             ),
         ),
-        Tool(name="memory_catalog", description=CATALOG_DESCRIPTION, inputSchema=_object({})),
+        Tool(
+            name="memory_catalog",
+            description=CATALOG_DESCRIPTION,
+            inputSchema=_object({"topic": _string("Expand all entries in this topic.")} if topic else {}),
+        ),
     ]
     if writable:
         tools.insert(
@@ -289,6 +347,7 @@ def tool_definitions(
             )
         )
         if review:
+            target = _object({"ref": _string(), "version": _string()}, ("ref", "version"))
             tools.extend(
                 [
                     Tool(
@@ -305,12 +364,150 @@ def tool_definitions(
                         ),
                     ),
                     Tool(
+                        name="memory_consolidate",
+                        description=CONSOLIDATE_DESCRIPTION,
+                        inputSchema=_object(
+                            {
+                                "keep_ref": _string(),
+                                "keep_version": _string(),
+                                "others": {
+                                    "type": "array",
+                                    "items": target,
+                                    "minItems": 1,
+                                    "maxItems": MAX_CONSOLIDATE_OTHERS,
+                                },
+                                "title": {
+                                    **_string(
+                                        "State the rule itself: what to do, covering every original rule.",
+                                        limit=MAX_TITLE,
+                                        minimum=1,
+                                    ),
+                                    "not": {"pattern": r"[\r\n]"},
+                                },
+                                "body": _string(
+                                    "Preserve every original condition, negation and scope.", limit=MAX_BODY, minimum=1
+                                ),
+                                "applies_when": _string("Cover all original scenarios.", limit=MAX_APPLIES_WHEN),
+                            },
+                            ("keep_ref", "keep_version", "others", "title", "body", "applies_when"),
+                        ),
+                    ),
+                    Tool(
+                        name="memory_set_rules",
+                        description="Replace the project's entire cross-task rule list with at most 25 active refs.",
+                        inputSchema=_object(
+                            {"refs": {"type": "array", "items": _string(minimum=1), "maxItems": 25}}, ("refs",)
+                        ),
+                    ),
+                    Tool(
+                        name="memory_archive",
+                        description="Soft-archive an obsolete active intent or engineering entry at its exact version, with a reason.",
+                        inputSchema=_object(
+                            {
+                                "ref": _string(minimum=1),
+                                "version": _string(minimum=1),
+                                "reason": _string(minimum=1, limit=2000),
+                            },
+                            ("ref", "version", "reason"),
+                        ),
+                    ),
+                    Tool(
+                        name="memory_set_topic",
+                        description=SET_TOPIC_DESCRIPTION,
+                        inputSchema=_object(
+                            {
+                                "entries": {
+                                    "type": "array",
+                                    "items": target,
+                                    "minItems": 1,
+                                    "maxItems": MAX_TOPIC_ENTRIES,
+                                },
+                                "topic": {
+                                    **_string("A short noun phrase naming the area.", limit=MAX_TOPIC_CHARS, minimum=1),
+                                    "not": {"pattern": r"[\r\n]"},
+                                },
+                            },
+                            ("entries", "topic"),
+                        ),
+                    ),
+                    Tool(
+                        name="memory_attach_file",
+                        description=ATTACH_FILE_DESCRIPTION,
+                        inputSchema=_object(
+                            {
+                                "ref": _string("The project engineering entry to attach files to."),
+                                "version": _string("The version returned by memory_read."),
+                                "paths": {
+                                    "type": "array",
+                                    "items": _string("A path inside the current project root.", minimum=1),
+                                    "minItems": 1,
+                                    "maxItems": MAX_ATTACH_PATHS,
+                                },
+                            },
+                            ("ref", "version", "paths"),
+                        ),
+                    ),
+                    Tool(
+                        name="memory_mark_reviewed",
+                        description=MARK_REVIEWED_DESCRIPTION,
+                        inputSchema=_object(
+                            {
+                                "items": {
+                                    "type": "array",
+                                    "items": _object(
+                                        {
+                                            "ref": _string(),
+                                            "version": _string(),
+                                            "disposition": _string(
+                                                "One line saying what you did with this entry and why.",
+                                                limit=MAX_DISPOSITION,
+                                                minimum=1,
+                                            ),
+                                        },
+                                        ("ref", "version", "disposition"),
+                                    ),
+                                    "minItems": 1,
+                                    "maxItems": MAX_REVIEW_ITEMS,
+                                },
+                            },
+                            ("items",),
+                        ),
+                    ),
+                    Tool(
                         name="memory_note_conflict",
                         description=NOTE_CONFLICT_DESCRIPTION,
                         inputSchema=_object({"ref_a": _string(), "ref_b": _string()}, ("ref_a", "ref_b")),
                     ),
                 ]
             )
+    if feedback:
+        tools.append(
+            Tool(
+                name="memory_feedback",
+                description=FEEDBACK_DESCRIPTION,
+                inputSchema=_object(
+                    {
+                        "items": {
+                            "type": "array",
+                            "items": _object(
+                                {
+                                    "ref": _string("A ref the session named in a memory_read call."),
+                                    "verdict": {
+                                        "type": "string",
+                                        "enum": ["used", "unused"],
+                                        "description": "used when the session relied on the entry, unused otherwise.",
+                                    },
+                                },
+                                ("ref", "verdict"),
+                            ),
+                            "minItems": 1,
+                            "maxItems": MAX_FEEDBACK_ITEMS,
+                        },
+                    },
+                    ("items",),
+                ),
+            )
+        )
     if created_rewrites or describe_refs:
         for tool in tools:
             properties = tool.inputSchema["properties"]
@@ -346,7 +543,7 @@ class ForgetRequest:
 
 @dataclass(frozen=True, slots=True)
 class CatalogRequest:
-    pass
+    topic: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +567,70 @@ class NoteConflictRequest:
     ref_b: str
 
 
+@dataclass(frozen=True, slots=True)
+class ConsolidateTarget:
+    ref: str
+    version: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConsolidateRequest:
+    keep_ref: str
+    keep_version: str
+    others: tuple[ConsolidateTarget, ...]
+    title: str
+    body: str
+    applies_when: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SetRulesRequest:
+    refs: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveRequest:
+    ref: str
+    version: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class MarkReviewedItem:
+    ref: str
+    version: str
+    disposition: str
+
+
+@dataclass(frozen=True, slots=True)
+class MarkReviewedRequest:
+    items: tuple[MarkReviewedItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SetTopicRequest:
+    entries: tuple[ConsolidateTarget, ...]
+    topic: str
+
+
+@dataclass(frozen=True, slots=True)
+class AttachFileRequest:
+    ref: str
+    version: str
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FeedbackItem:
+    ref: str
+    verdict: FeedbackVerdict
+
+
+@dataclass(frozen=True, slots=True)
+class FeedbackRequest:
+    items: tuple[FeedbackItem, ...]
+
+
 Request = (
     SaveRequest
     | ReadRequest
@@ -379,6 +640,13 @@ Request = (
     | WithdrawRequest
     | MergeRequest
     | NoteConflictRequest
+    | ConsolidateRequest
+    | SetRulesRequest
+    | ArchiveRequest
+    | MarkReviewedRequest
+    | AttachFileRequest
+    | FeedbackRequest
+    | SetTopicRequest
 )
 
 
@@ -460,7 +728,23 @@ def _evidence(raw: object) -> tuple[EvidenceClaim, ...]:
     return tuple(claims)
 
 
-def decode_request(name: str, arguments: object) -> Request:
+def _targets(raw: object, label: str, maximum: int) -> tuple[ConsolidateTarget, ...]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= maximum:
+        raise _invalid(f"{label} must be a list of 1 to {maximum} entries")
+    targets: list[ConsolidateTarget] = []
+    for index, value in enumerate(raw):
+        path = f"{label}[{index}]"
+        item = _fields(value, {"ref", "version"}, {"ref", "version"}, path)
+        targets.append(
+            ConsolidateTarget(
+                _text(item, "ref", minimum=1, label=path + ".ref"),
+                _text(item, "version", minimum=1, label=path + ".version"),
+            )
+        )
+    return tuple(targets)
+
+
+def decode_request(name: str, arguments: object, *, allow_save_topic: bool = True) -> Request:
     """Reject null, extra fields and coercions before invoking any context provider."""
     if name == "memory_read":
         fields = _fields(arguments, {"ref"}, {"ref"})
@@ -507,29 +791,124 @@ def decode_request(name: str, arguments: object) -> Request:
     if name == "memory_note_conflict":
         fields = _fields(arguments, {"ref_a", "ref_b"}, {"ref_a", "ref_b"})
         return NoteConflictRequest(_text(fields, "ref_a"), _text(fields, "ref_b"))
+    if name == "memory_consolidate":
+        fields = _fields(
+            arguments,
+            {"keep_ref", "keep_version", "others", "title", "body", "applies_when"},
+            {"keep_ref", "keep_version", "others", "title", "body", "applies_when"},
+        )
+        title = _text(fields, "title", minimum=1, maximum=MAX_TITLE)
+        if "\r" in title or "\n" in title:
+            raise _invalid("title must be one line")
+        return ConsolidateRequest(
+            _text(fields, "keep_ref"),
+            _text(fields, "keep_version"),
+            _targets(fields["others"], "others", MAX_CONSOLIDATE_OTHERS),
+            title,
+            _text(fields, "body", minimum=1, maximum=MAX_BODY),
+            _optional(fields, "applies_when", maximum=MAX_APPLIES_WHEN),
+        )
+    if name == "memory_set_rules":
+        fields = _fields(arguments, {"refs"}, {"refs"})
+        refs = fields["refs"]
+        if (
+            not isinstance(refs, list)
+            or len(refs) > 25
+            or any(not isinstance(ref, str) or not ref.strip() for ref in refs)
+        ):
+            raise _invalid("refs must be a list of at most 25 non-empty refs")
+        return SetRulesRequest(tuple(refs))
+    if name == "memory_archive":
+        fields = _fields(arguments, {"ref", "version", "reason"}, {"ref", "version", "reason"})
+        return ArchiveRequest(
+            _text(fields, "ref", minimum=1),
+            _text(fields, "version", minimum=1),
+            _text(fields, "reason", minimum=1, maximum=2000),
+        )
+    if name == "memory_mark_reviewed":
+        fields = _fields(arguments, {"items"}, {"items"})
+        raw = fields["items"]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_REVIEW_ITEMS:
+            raise _invalid(f"items must be a list of 1 to {MAX_REVIEW_ITEMS} items")
+        items: list[MarkReviewedItem] = []
+        for index, value in enumerate(raw):
+            path = f"items[{index}]"
+            item = _fields(value, {"ref", "version", "disposition"}, {"ref", "version", "disposition"}, path)
+            items.append(
+                MarkReviewedItem(
+                    _text(item, "ref", minimum=1, label=path + ".ref"),
+                    _text(item, "version", minimum=1, label=path + ".version"),
+                    _text(
+                        item,
+                        "disposition",
+                        minimum=1,
+                        maximum=MAX_DISPOSITION,
+                        label=path + ".disposition",
+                    ),
+                )
+            )
+        return MarkReviewedRequest(tuple(items))
+    if name == "memory_attach_file":
+        fields = _fields(arguments, {"ref", "version", "paths"}, {"ref", "version", "paths"})
+        raw = fields["paths"]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_ATTACH_PATHS:
+            raise _invalid(f"paths must be a list of 1 to {MAX_ATTACH_PATHS} paths")
+        paths: list[str] = []
+        for index, value in enumerate(raw):
+            if not isinstance(value, str) or not value.strip():
+                raise _invalid(f"paths[{index}] must be a non-empty string")
+            paths.append(value)
+        return AttachFileRequest(
+            _text(fields, "ref", minimum=1),
+            _text(fields, "version", minimum=1),
+            tuple(paths),
+        )
+    if name == "memory_feedback":
+        fields = _fields(arguments, {"items"}, {"items"})
+        raw = fields["items"]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_FEEDBACK_ITEMS:
+            raise _invalid(f"items must be a list of 1 to {MAX_FEEDBACK_ITEMS} items")
+        items: list[FeedbackItem] = []
+        for index, value in enumerate(raw):
+            path = f"items[{index}]"
+            item = _fields(value, {"ref", "verdict"}, {"ref", "verdict"}, path)
+            verdict = _text(item, "verdict", label=path + ".verdict")
+            if verdict == "used":
+                choice: FeedbackVerdict = "used"
+            elif verdict == "unused":
+                choice = "unused"
+            else:
+                raise _invalid(f"{path}.verdict must be used or unused")
+            items.append(FeedbackItem(_text(item, "ref", minimum=1, label=path + ".ref"), choice))
+        return FeedbackRequest(tuple(items))
+    if name == "memory_set_topic":
+        fields = _fields(arguments, {"entries", "topic"}, {"entries", "topic"})
+        topic = _text(fields, "topic")
+        if topic_problems(topic):
+            raise _invalid("topic must be non-empty single-line text of at most 24 characters")
+        return SetTopicRequest(_targets(fields["entries"], "entries", MAX_TOPIC_ENTRIES), topic)
     if name == "memory_catalog":
-        _fields(arguments, set(), set())
-        return CatalogRequest()
+        fields = _fields(arguments, {"topic"}, set())
+        return CatalogRequest(_optional(fields, "topic"))
     if name != "memory_save":
         raise MemoryOperationError("memory_invalid_input", "Unknown memory tool.")
-    fields = _fields(
-        arguments,
-        {
-            "type",
-            "title",
-            "body",
-            "applies_when",
-            "scope",
-            "user_quotes",
-            "ref",
-            "version",
-            "evidence",
-            "context_quote",
-            "context_candidate",
-            "context_session",
-        },
-        {"type", "title", "body"},
-    )
+    allowed = {
+        "type",
+        "title",
+        "body",
+        "applies_when",
+        "scope",
+        "user_quotes",
+        "ref",
+        "version",
+        "evidence",
+        "context_quote",
+        "context_candidate",
+        "context_session",
+    }
+    if allow_save_topic:
+        allowed.add("topic")
+    fields = _fields(arguments, allowed, {"type", "title", "body"})
     type = _text(fields, "type")
     if type not in ("intent", "engineering"):
         raise _invalid("type must be intent or engineering")
@@ -580,4 +959,5 @@ def decode_request(name: str, arguments: object) -> Request:
         _text(fields, "context_quote", maximum=MAX_CONTEXT, minimum=1) if "context_quote" in fields else None,
         _optional(fields, "context_candidate"),
         _text(fields, "context_session", minimum=1) if "context_session" in fields else None,
+        topic=_optional(fields, "topic"),
     )

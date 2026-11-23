@@ -47,6 +47,7 @@ from chrys.service.memory.storage.store import (
     ToolResultEvidence,
     UserReportEvidence,
 )
+from chrys.service.memory.usage import UsageLog, UsageRecord
 from chrys.service.memory.verification import (
     ConversationView,
     QuoteClaim,
@@ -530,6 +531,42 @@ def test_sorting_merges_scopes_by_type_parsed_time_id_then_scope() -> None:
         tied_project.ref,
         tied_global.ref,
         engineering.ref,
+    ]
+
+
+async def test_catalog_puts_latest_used_first_within_each_type(tmp_path: Path) -> None:
+    intent_old = replace(item("project:000000000001", "old intent"), updated="2026-11-01T00:00:00Z")
+    intent_new = replace(item("project:000000000002", "new intent"), updated="2026-11-03T00:00:00Z")
+    engineering_old = replace(
+        item("project:000000000003", "old engineering"), type="engineering", updated="2026-11-01T00:00:00Z"
+    )
+    engineering_new = replace(
+        item("project:000000000004", "new engineering"), type="engineering", updated="2026-11-03T00:00:00Z"
+    )
+    snapshot = CatalogSnapshot((intent_old, intent_new, engineering_old, engineering_new), ())
+
+    def refs(text: str | None) -> list[str]:
+        assert text is not None
+        return [line.split(" ")[1] for line in text.splitlines() if line.startswith("- ")]
+
+    today = render_catalog(snapshot)
+    assert refs(today) == [intent_new.ref, intent_old.ref, engineering_new.ref, engineering_old.ref]
+    empty = await UsageLog(tmp_path).read()
+    assert render_catalog(snapshot, latest_used=empty.latest_used) == today
+
+    await UsageLog(tmp_path).record(
+        [
+            UsageRecord(intent_old.ref, None, "used", "2026-11-04T00:00:00Z", "s"),
+            UsageRecord(intent_new.ref, None, "used", "2026-11-06T00:00:00Z", "s"),
+            UsageRecord(engineering_old.ref, None, "used", "2026-11-05T00:00:00Z", "s"),
+        ]
+    )
+    ledger = await UsageLog(tmp_path).read()
+    assert refs(render_catalog(snapshot, latest_used=ledger.latest_used)) == [
+        intent_new.ref,
+        intent_old.ref,
+        engineering_old.ref,
+        engineering_new.ref,
     ]
 
 

@@ -30,6 +30,7 @@ from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.memory.project import bind_project
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryEntryDraft, Quote
+from chrys.service.memory.usage import UsageLog
 from chrys.service.memory.verification import ConversationView
 from tests.support.paths import SRC_ROOT
 from tests.support.secure_files import plant_owner_only_bytes
@@ -203,7 +204,21 @@ async def test_standalone_read_only_session_reads_file_store_and_rejects_forged_
                 assert str(child.workdir) not in _text(with_meta)
     assert len(captured_children) == 1
     assert not captured_children[0].is_running()
-    assert await asyncio.to_thread(_memory_files, child.memory_root) == before
+    after = await asyncio.to_thread(_memory_files, child.memory_root)
+    assert after.pop("usage.jsonl")
+    assert after == before
+    recalled = await asyncio.to_thread(_change_records, child.memory_root / "usage.jsonl")
+    assert len(recalled) == (2 if host == "codex" else 1)
+    assert all(record["ref"] == created.ref and record["version"] == created.version for record in recalled)
+    assert all(record["verdict"] == "recalled" for record in recalled)
+    assert len({record["source"] for record in recalled}) == 1
+    assert all(isinstance(record["source"], str) and record["source"] for record in recalled)
+    for record in recalled:
+        assert datetime.fromisoformat(str(record["at"])).tzinfo is UTC
+    ledger = await UsageLog(child.memory_root).read()
+    assert ledger.used_refs == set()
+    assert ledger.latest_used == {}
+    assert ledger.first_at is None
 
 
 async def test_empty_catalog_is_a_tool_answer_not_a_withdrawal(

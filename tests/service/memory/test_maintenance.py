@@ -643,3 +643,14 @@ async def test_retention_consumes_distinct_stored_occurrences_before_reusing_the
             stored=(first, second),
         )
     assert result == (first, second, first)
+
+
+async def test_merge_carries_the_refs_the_dropped_entry_absorbed(store: FileMemoryStore) -> None:
+    first = original()
+    earlier = "project:111111111111"
+    keep = await store.create(PROJECT, first)
+    drop = await store.create(PROJECT, replace(first, title="Duplicate", merged_from=(earlier,)))
+    await MemoryWriter(store, PROJECT, "extraction", change_log=RecordingLog(), source="extract-synthetic").merge(
+        keep.ref, keep.version, drop.ref, drop.version
+    )
+    assert (await store.get(PROJECT, keep.ref)).entry.merged_from == (earlier, drop.ref)

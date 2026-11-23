@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -15,6 +16,8 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from chrys.app.memory_hosts.extraction_review import load_review_snapshot
 from chrys.app.memory_hosts.extraction_tasks import OperationNotAdmitted, OperationOwner
 from chrys.app.memory_hosts.schemas import (
+    CatalogRequest,
+    FeedbackRequest,
     MergeRequest,
     NoteConflictRequest,
     ReadRequest,
@@ -57,6 +60,7 @@ from chrys.kernel.exchanges import (
 )
 from chrys.service.agent_middleware.response_validation import ResponseValidationMiddleware
 from chrys.service.llm.clients import create_client
+from chrys.service.memory.change_log import MemoryChange
 from chrys.service.memory.extraction import (
     DEFAULT_MATERIAL_PROFILE,
     CallOutcome,
@@ -68,10 +72,11 @@ from chrys.service.memory.extraction import (
     Termination,
     UsageField,
     UsageSummary,
+    profile_with_active_count,
     render_prompt,
 )
 from chrys.service.memory.names import MEMORY_TOOL_NAMES
-from chrys.service.memory.operations import MemoryReader, MemoryWriter, MergePartialError, SaveRequest
+from chrys.service.memory.operations import MemoryReader, MemoryWriter, MergePartialError, SaveRequest, _scope_for_ref
 from chrys.service.memory.render import (
     render_catalog,
     render_entry,
@@ -79,10 +84,20 @@ from chrys.service.memory.render import (
     render_merged,
     render_saved,
     render_search,
+    render_topic,
     render_withdrawn,
+    render_workspace_catalog,
 )
-from chrys.service.memory.storage.store import ENTRY_ID_RE, MemoryInputRejected, MemoryOperationError, parse_ref
+from chrys.service.memory.rules import rules_for
+from chrys.service.memory.storage.store import (
+    ENTRY_ID_RE,
+    MemoryInputRejected,
+    MemoryOperationError,
+    MemoryScope,
+    parse_ref,
+)
 from chrys.service.memory.tuning import V0, MemoryTuning
+from chrys.service.memory.usage import UsageLog, UsageRecord, usage_for, usage_timestamp
 from chrys.service.memory.verification import SourceVerificationError
 from chrys.service.profiles.models.options import (
     AUTO_INTERLEAVED_THINKING_OPTION,
@@ -96,12 +111,24 @@ if TYPE_CHECKING:
     from chrys.service.memory.storage.store import MemoryStore
 
 _TOOL_NAMES = MEMORY_TOOL_NAMES & {
+    "memory_catalog",
     "memory_search",
     "memory_read",
     "memory_save",
     "memory_withdraw",
     "memory_merge",
     "memory_note_conflict",
+    "memory_feedback",
+    "memory_consolidate",
+    "memory_mark_reviewed",
+    "memory_attach_file",
+    "memory_set_topic",
+    "memory_set_rules",
+    "memory_archive",
+} | {
+    # Read-only project inspection: admitted only when the caller's allowlist names them.
+    "project_read",
+    "project_grep",
 }
 _KNOWN_RAW_TOOLS = frozenset(
     {
@@ -144,6 +171,8 @@ _PAIRING = PairingPolicy(
     empty_id=EmptyIdPolicy.UNPAIRABLE_OCCURRENCE,
     malformed_id="treat_as_none",
 )
+
+logger = logging.getLogger(__name__)
 
 
 Wire = Literal["responses", "messages"]
@@ -268,6 +297,8 @@ def extraction_tool_schemas(
             review=profile.tool_schema == "engineering",
             created_rewrites=profile.allow_created_rewrites,
             describe_refs=profile.describe_refs,
+            feedback="memory_feedback" in profile.tool_names,
+            topic=profile.catalog_topics,
         )
         if definition.name in _TOOL_NAMES & MEMORY_TOOL_NAMES & set(profile.tool_names)
     ]
@@ -275,6 +306,8 @@ def extraction_tool_schemas(
     for definition in definitions:
         schema = definition.inputSchema
         if definition.name == "memory_save":
+            if profile.capacity_guidance:
+                del schema["properties"]["topic"]
             schema["properties"]["type"]["enum"] = list(profile.allowed_types)
             quote = schema["properties"]["user_quotes"]["items"]
             quote["required"] = ["text", "session"]
@@ -542,7 +575,7 @@ class ExtractionGuard(ChatMiddleware):
         for content in calls:
             if (
                 content.type != "function_call"
-                or content.name not in self.tool_names & _TOOL_NAMES & MEMORY_TOOL_NAMES
+                or content.name not in self.tool_names & _TOOL_NAMES
                 or content.informational_only
                 or content.provider_hosted
             ):
@@ -591,6 +624,7 @@ class ICodeExecutor:
         self.profile = profile.profile
         self.wire = profile.wire
         self.store, self.change_log, self.run_id = store, change_log, run_id
+        self.usage: UsageLog | None = usage_for(store)
         self.references = references
         self.material_profile = material_profile
         self.max_turns, self.timeout_seconds = max_turns, timeout_seconds
@@ -623,7 +657,18 @@ class ICodeExecutor:
         tools = self._tools(reader, writer, batch, owner, guard)
 
         async def prepare_prompt() -> str:
-            catalog = render_catalog(await owner.run(reader.catalog()), tuning=self.tuning) or _EMPTY_CATALOG
+            catalog_snapshot = await owner.run(reader.catalog())
+            rules = rules_for(self.store, batch.project)
+            rule_refs = (
+                await owner.run(rules.read((*catalog_snapshot.project, *catalog_snapshot.global_)))
+                if rules is not None and self.material_profile.capacity_guidance
+                else ()
+            )
+            catalog = (
+                render_workspace_catalog(catalog_snapshot, tuning=self.tuning, rules=rule_refs)
+                if self.material_profile.capacity_guidance
+                else render_catalog(catalog_snapshot, tuning=self.tuning, topics=self.material_profile.catalog_topics)
+            ) or _EMPTY_CATALOG
             review = (
                 (await owner.run(load_review_snapshot(self.store, batch.project))).lists(
                     batch.sources, related_limit=self.tuning.related_entry_cap
@@ -635,9 +680,12 @@ class ICodeExecutor:
                 batch,
                 catalog,
                 self.references,
-                profile=self.material_profile,
+                profile=profile_with_active_count(
+                    self.material_profile, len(catalog_snapshot.project) + len(catalog_snapshot.global_)
+                ),
                 related_entries=review.related_entries if review is not None else "",
                 withdrawn_entries=review.withdrawn_entries if review is not None else "",
+                read_entries=review.read_entries if review is not None else "",
             )
 
         return await run_agent(
@@ -651,14 +699,72 @@ class ICodeExecutor:
             timeout_seconds=self.timeout_seconds,
         )
 
-    async def _note_conflict(self, request: NoteConflictRequest) -> str:
+    async def _note_conflict(self, request: NoteConflictRequest, project: MemoryScope | None) -> str:
         for ref in (request.ref_a, request.ref_b):
             _, entry_id = parse_ref(ref)
             if not ENTRY_ID_RE.fullmatch(entry_id):
                 raise MemoryInputRejected("memory_invalid_input", "A conflict needs two valid entry refs.")
         if request.ref_a == request.ref_b:
             raise MemoryInputRejected("memory_invalid_input", "A conflict needs two different entry refs.")
+        if self.usage is not None:
+            at = usage_timestamp()
+            records: list[UsageRecord] = []
+            for ref in (request.ref_a, request.ref_b):
+                version: str | None = None
+                try:
+                    stored = await self.store.get(_scope_for_ref(ref, project), ref)
+                except MemoryOperationError:
+                    version = None
+                else:
+                    version = stored.version
+                records.append(UsageRecord(ref, version, "conflict", at, self.run_id))
+            await self.usage.record(records)
         return "Conflict noted; both entries were left unchanged."
+
+    async def _feedback(self, request: FeedbackRequest, read_set: frozenset[str], project: MemoryScope | None) -> str:
+        for item in request.items:
+            if item.ref not in read_set:
+                raise MemoryInputRejected(
+                    "memory_invalid_input",
+                    f"{item.ref} was not read in this session; memory_feedback judges only entries the "
+                    "session read with memory_read.",
+                )
+        at = usage_timestamp()
+        records: list[UsageRecord] = []
+        for item in request.items:
+            scope = _scope_for_ref(item.ref, project)
+            version: str | None = None
+            try:
+                stored = await self.store.get(scope, item.ref)
+                version = stored.version
+                if item.verdict == "used" and stored.archived:
+                    try:
+                        await self.store.restore(scope, item.ref)
+                    except MemoryOperationError:
+                        logger.warning("An archived memory entry used by a session could not be restored.")
+                    else:
+                        try:
+                            await self.change_log.append(
+                                MemoryChange(
+                                    time=at,
+                                    scope=scope,
+                                    ref=item.ref,
+                                    type=stored.entry.type,
+                                    operation="restore",
+                                    written_by="extraction",
+                                    source=f"memory_feedback:{self.run_id}",
+                                    before_version=stored.version,
+                                    after_version=stored.version,
+                                )
+                            )
+                        except Exception:
+                            logger.warning("Memory change logging failed after restoring a used archived entry.")
+            except MemoryOperationError:
+                pass
+            records.append(UsageRecord(item.ref, version, item.verdict, at, self.run_id))
+        if self.usage is not None:
+            await self.usage.record(records)
+        return "Feedback recorded."
 
     def _tools(
         self,
@@ -668,6 +774,8 @@ class ICodeExecutor:
         owner: OperationOwner,
         guard: ExtractionGuard,
     ) -> list[FunctionTool]:
+        read_set = frozenset(ref for source in batch.sources for ref in source.read_refs)
+
         def bind(name: str) -> Callable[..., Awaitable[str]]:
             async def invoke(ctx: FunctionInvocationContext, **arguments: Any) -> str:
                 call_id = ctx.metadata.get("call_id")
@@ -680,11 +788,38 @@ class ICodeExecutor:
                     conflict = False
                     outcome: CallOutcome = "success"
                     try:
-                        request = decode_request(name, arguments)
+                        request = decode_request(
+                            name, arguments, allow_save_topic=not self.material_profile.capacity_guidance
+                        )
                         if isinstance(request, SearchRequest):
                             result = render_search(await reader.search(request.query, request.scope, request.cursor))
                         elif isinstance(request, ReadRequest):
                             result = render_entry(await reader.read(request.ref))
+                        elif isinstance(request, CatalogRequest):
+                            snapshot = await reader.catalog()
+                            latest_used = (await self.usage.read()).latest_used if self.usage is not None else None
+                            rules = rules_for(self.store, batch.project)
+                            rule_refs = (
+                                await rules.read((*snapshot.project, *snapshot.global_))
+                                if rules is not None
+                                and self.material_profile.capacity_guidance
+                                and request.topic is None
+                                else ()
+                            )
+                            result = (
+                                render_topic(snapshot, request.topic, latest_used)
+                                if request.topic is not None
+                                else render_workspace_catalog(
+                                    snapshot, rules=rule_refs, tuning=self.tuning, latest_used=latest_used
+                                )
+                                if self.material_profile.capacity_guidance
+                                else render_catalog(
+                                    snapshot,
+                                    tuning=self.tuning,
+                                    topics=self.material_profile.catalog_topics,
+                                    latest_used=latest_used,
+                                )
+                            ) or _EMPTY_CATALOG
                         elif isinstance(request, SaveRequest):
                             result_saved = await writer.save(request, batch.source_index.view)
                             saved = SaveReceipt(
@@ -704,10 +839,14 @@ class ICodeExecutor:
                                 request.keep_ref, request.keep_version, request.drop_ref, request.drop_version
                             )
                             saved = SaveReceipt(merged.ref, merged.version, "merged")
+                            if self.usage is not None:
+                                await self.usage.carry((request.drop_ref,), merged.ref, merged.version)
                             result = render_merged(merged)
                         elif isinstance(request, NoteConflictRequest):
-                            result = await self._note_conflict(request)
+                            result = await self._note_conflict(request, batch.project)
                             conflict = True
+                        elif isinstance(request, FeedbackRequest):
+                            result = await self._feedback(request, read_set, batch.project)
                         else:
                             raise MemoryOperationError("memory_invalid_input", "Unknown extraction tool.")
                     except SourceVerificationError as error:

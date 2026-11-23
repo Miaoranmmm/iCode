@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,11 +14,18 @@ import pytest
 from chrys.app.memory_hosts import executor_icode as executor_module
 from chrys.app.memory_hosts.executor_icode import ICodeExecutor, extraction_tool_schemas
 from chrys.app.memory_hosts.mcp_server import MemoryTools
-from chrys.app.memory_hosts.schemas import decode_request, tool_definitions
+from chrys.app.memory_hosts.schemas import (
+    EXTRACTION_ONLY_TOOL_NAMES,
+    ConsolidateRequest,
+    FeedbackRequest,
+    decode_request,
+    tool_definitions,
+)
 from chrys.service.memory import extraction as core
 from chrys.service.memory.names import MEMORY_TOOL_NAMES
 from chrys.service.memory.storage.file_store import FileMemoryStore
-from chrys.service.memory.storage.store import MemoryEntryDraft, Quote
+from chrys.service.memory.storage.store import MemoryEntryDraft, MemoryOperationError, Quote
+from chrys.service.memory.usage import LEDGER_NAME, UsageLog
 from chrys.service.memory.verification import ConversationView, SourceMessage
 from tests.app.memory_hosts.executor_fakes import (
     PROJECT,
@@ -34,6 +42,8 @@ from tests.app.memory_hosts.executor_fakes import (
 from tests.app.memory_hosts.test_mcp import Context, text
 
 REVIEW_NAMES = {"memory_withdraw", "memory_merge", "memory_note_conflict"}
+REVIEW_V2_NAMES = {"memory_consolidate", "memory_mark_reviewed"}
+REVIEW_V3_NAMES = {"memory_attach_file"}
 REF_A = "project:aaaaaaaaaaaa"
 REF_B = "project:bbbbbbbbbbbb"
 
@@ -43,13 +53,34 @@ def review_arguments(name: str) -> dict[str, object]:
         return {"ref": REF_A, "version": "v", "user_quote": "No longer applicable.", "session": SESSION}
     if name == "memory_merge":
         return {"keep_ref": REF_A, "keep_version": "v", "drop_ref": REF_B, "drop_version": "v"}
+    if name == "memory_consolidate":
+        return {
+            "keep_ref": REF_A,
+            "keep_version": "v",
+            "others": [{"ref": REF_B, "version": "v"}],
+            "title": "Combined rule",
+            "body": "Rewritten rule.",
+            "applies_when": "All original scenarios.",
+        }
+    if name == "memory_mark_reviewed":
+        return {"items": [{"ref": REF_A, "version": "v", "disposition": "Keep as is"}]}
+    if name == "memory_attach_file":
+        return {"ref": REF_A, "version": "v", "paths": ["docs/a.md"]}
+    if name == "memory_feedback":
+        return {"items": [{"ref": REF_A, "verdict": "used"}]}
     return {"ref_a": REF_A, "ref_b": REF_B}
 
 
 def test_tool_schemas_keep_interactive_and_extraction_registration_separate() -> None:
+    assert REVIEW_V2_NAMES <= EXTRACTION_ONLY_TOOL_NAMES
+    assert REVIEW_V3_NAMES <= EXTRACTION_ONLY_TOOL_NAMES
+    assert "memory_feedback" in EXTRACTION_ONLY_TOOL_NAMES
     interactive = {tool.name for tool in tool_definitions(writable=True)}
     assert "memory_withdraw" in interactive
     assert "memory_merge" not in interactive and "memory_note_conflict" not in interactive
+    assert "memory_feedback" not in interactive
+    assert not (REVIEW_V2_NAMES & interactive)
+    assert not (REVIEW_V3_NAMES & interactive)
     assert {tool.name for tool in tool_definitions(writable=False)} == {
         "memory_read",
         "memory_search",
@@ -74,14 +105,58 @@ def test_tool_schemas_keep_interactive_and_extraction_registration_separate() ->
     )
 
 
-@pytest.mark.parametrize("name", sorted(REVIEW_NAMES))
+@pytest.mark.parametrize("name", sorted(REVIEW_NAMES | REVIEW_V2_NAMES | REVIEW_V3_NAMES))
 def test_each_review_tool_is_registered_in_names_decoder_and_native_allowlist(name: str) -> None:
     assert name in MEMORY_TOOL_NAMES
     assert name in executor_module._TOOL_NAMES
     assert decode_request(name, review_arguments(name)) is not None
 
 
-@pytest.mark.parametrize("name", sorted(REVIEW_NAMES))
+def test_memory_feedback_decodes_read_verdicts_but_never_reaches_the_interactive_tools() -> None:
+    assert "memory_feedback" in MEMORY_TOOL_NAMES and "memory_feedback" in executor_module._TOOL_NAMES
+    request = decode_request("memory_feedback", review_arguments("memory_feedback"))
+    assert isinstance(request, FeedbackRequest)
+    assert [(item.ref, item.verdict) for item in request.items] == [(REF_A, "used")]
+    with pytest.raises(MemoryOperationError):
+        decode_request("memory_feedback", {"items": [{"ref": REF_A, "verdict": "maybe"}]})
+    with pytest.raises(MemoryOperationError):
+        decode_request("memory_feedback", {"items": []})
+    assert "memory_feedback" not in {tool.name for tool in tool_definitions(writable=True, review=True)}
+
+
+def consolidate_arguments(others: int) -> dict[str, object]:
+    refs = [f"project:{index:012x}" for index in range(others)]
+    return {
+        "keep_ref": REF_A,
+        "keep_version": "v",
+        "others": [{"ref": ref, "version": "v"} for ref in refs],
+        "title": "Combined rule",
+        "body": "Rewritten rule.",
+        "applies_when": "All original scenarios.",
+    }
+
+
+def test_consolidate_schema_and_decoder_accept_three_others_but_not_four() -> None:
+    tool = next(item for item in tool_definitions(writable=True, review=True) if item.name == "memory_consolidate")
+    others = tool.inputSchema["properties"]["others"]
+    assert others["maxItems"] == 3
+    request = decode_request("memory_consolidate", consolidate_arguments(3))
+    assert isinstance(request, ConsolidateRequest) and len(request.others) == 3
+    with pytest.raises(MemoryOperationError):
+        decode_request("memory_consolidate", consolidate_arguments(4))
+
+
+def test_consolidate_decoder_requires_model_body_and_applies_when() -> None:
+    arguments = consolidate_arguments(1)
+    request = decode_request("memory_consolidate", arguments)
+    assert isinstance(request, ConsolidateRequest)
+    assert request.body == "Rewritten rule." and request.applies_when == "All original scenarios."
+    for field in ("body", "applies_when"):
+        with pytest.raises(MemoryOperationError):
+            decode_request("memory_consolidate", {key: value for key, value in arguments.items() if key != field})
+
+
+@pytest.mark.parametrize("name", sorted(REVIEW_NAMES | REVIEW_V2_NAMES | REVIEW_V3_NAMES))
 async def test_read_only_gate_refuses_every_review_tool_before_decoding_or_context(tmp_path: Path, name: str) -> None:
     context = Context()
     tools = MemoryTools(FileMemoryStore(tmp_path / "memory"), "read-only", context)
@@ -90,7 +165,16 @@ async def test_read_only_gate_refuses_every_review_tool_before_decoding_or_conte
     assert context.reads == [] and context.writes == []
 
 
-@pytest.mark.parametrize("name", ["memory_merge", "memory_note_conflict"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "memory_merge",
+        "memory_note_conflict",
+        "memory_feedback",
+        *sorted(REVIEW_V2_NAMES),
+        *sorted(REVIEW_V3_NAMES),
+    ],
+)
 async def test_interactive_connection_never_dispatches_extraction_only_tools(tmp_path: Path, name: str) -> None:
     context = Context()
     result = await MemoryTools(FileMemoryStore(tmp_path / "memory"), "read-write", context).call(
@@ -156,10 +240,23 @@ async def test_note_conflict_counts_only_and_never_touches_store(
         1,
     )
     assert result.saved == () and log.changes == []
-    assert not await asyncio.to_thread((tmp_path / "memory").exists)
+    ledger = await UsageLog(tmp_path / "memory").read()
+    assert ledger.latest_conflict.keys() == {REF_A, REF_B}
+    assert ledger.used_refs == set()
+    rows = [
+        json.loads(line)
+        for line in (
+            await asyncio.to_thread((tmp_path / "memory" / LEDGER_NAME).read_text, encoding="utf-8")
+        ).splitlines()
+    ]
+    assert [(row["ref"], row["verdict"], row["version"]) for row in rows] == [
+        (REF_A, "conflict", None),
+        (REF_B, "conflict", None),
+    ]
+    assert not await asyncio.to_thread(lambda: tuple((tmp_path / "memory").rglob("changes*.jsonl")))
 
 
-@pytest.mark.parametrize("name", sorted(REVIEW_NAMES))
+@pytest.mark.parametrize("name", sorted(REVIEW_NAMES | REVIEW_V3_NAMES))
 async def test_guard_rejects_review_calls_when_the_global_registration_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -172,7 +269,7 @@ async def test_guard_rejects_review_calls_when_the_global_registration_is_missin
     assert result.saved == () and log.changes == []
 
 
-@pytest.mark.parametrize("name", sorted(REVIEW_NAMES))
+@pytest.mark.parametrize("name", sorted(REVIEW_NAMES | REVIEW_V3_NAMES))
 async def test_user_v2_guard_refuses_review_tools_without_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -241,10 +338,10 @@ async def test_admitted_review_operation_survives_cancellation_with_typed_result
     else:
         original_note = ICodeExecutor._note_conflict
 
-        async def gated_note(executor: ICodeExecutor, request: NoteConflictRequest) -> str:
+        async def gated_note(executor: ICodeExecutor, request: NoteConflictRequest, project) -> str:
             entered.set()
             await release.wait()
-            return await original_note(executor, request)
+            return await original_note(executor, request, project)
 
         monkeypatch.setattr(ICodeExecutor, "_note_conflict", gated_note)
         arguments = {"ref_a": first.ref, "ref_b": second.ref}

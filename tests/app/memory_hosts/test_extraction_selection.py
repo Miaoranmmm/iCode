@@ -132,7 +132,7 @@ async def test_comparison_reports_three_policies_with_source_omission_counts_onl
     frozen_selection: FrozenInputs,
 ) -> None:
     report = await selection.compare_selection(frozen_selection.manifest)
-    assert report["material_profile"] == "full-v4"
+    assert report["material_profile"] == "full-v7"
     assert report["material_budget"] == 600
     assert report["source_sessions"] == 1
     assert set(report["policies"]) == {"chronological", "head_tail", "signal_first"}
@@ -348,7 +348,7 @@ async def test_comparison_uses_all_three_policies_on_the_shared_full_planner(
         oversize_selection: OversizeSelection,
         max_batches: int,
     ) -> tuple[ExtractionBatch, ...]:
-        assert profile.name == "full-v4"
+        assert profile.name == "full-v7"
         assert budget == 600
         assert max_batches == len(sources)
         policies.append(oversize_selection)

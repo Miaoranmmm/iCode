@@ -43,6 +43,7 @@ class Clock:
 @dataclass
 class Launcher:
     calls: list[list[str]] = field(default_factory=list)
+    wrappers: list[tuple[str, str]] = field(default_factory=list)
     logs: list[BinaryIO] = field(default_factory=list)
     fail: bool = False
 
@@ -57,7 +58,10 @@ class Launcher:
         start_new_session: bool | None = None,
         creationflags: int = 0,
     ) -> None:
-        self.calls.append(args)
+        # Every job runs under the isolated exit-code wrapper; calls records the job's own argv.
+        assert args[:5] == [sys.executable, "-I", "-S", "-c", auto_extract._JOB_WRAPPER]
+        self.wrappers.append((args[5], args[6]))
+        self.calls.append(args[7:])
         self.logs.append(stdout)
         assert stdin == subprocess.DEVNULL
         assert stdout is stderr
@@ -147,7 +151,7 @@ def test_opt_in_preserves_catalog_and_claims_only_after_delivery(
         creationflags: int = 0,
     ) -> None:
         assert harness.registry.read_registration(KEY) is not None
-        assert harness.registry.read_delivery(KEY, "full-session-id").last_text == baseline.rstrip("\n")
+        assert harness.registry.read_delivery(KEY, "full-session-id").catalog_text == baseline.rstrip("\n")
         assert not harness.registry.needs_redeliver(KEY, "full-session-id")
         original(
             args,
@@ -707,3 +711,130 @@ def test_paused_review_relaunches_only_once_per_interval(tmp_path, launcher, clo
     clock.now += auto_extract.REVIEW_INTERVAL_SECONDS
     auto_extract.maybe_start(root, tmp_path / "claude", tmp_path, "X", "id")
     assert launches() == 2
+
+
+def test_review_runs_hourly_while_a_window_is_pending(tmp_path, launcher, clock, monkeypatch):
+    from chrys.app.memory_hosts.review_state import REVIEW_VERSION, WINDOW_FILL_COUNT, ReviewState, save_state
+
+    monkeypatch.setattr(auto_extract, "_review_due", _REAL_REVIEW_DUE)
+    root = tmp_path / "memory"
+    save_state(
+        root,
+        "id",
+        ReviewState(policy=REVIEW_VERSION, success_at=clock.now, pending_count=WINDOW_FILL_COUNT),
+    )
+
+    def launches() -> int:
+        return len([args for args in launcher.calls if "chrys.app.memory_hosts.review" in args])
+
+    def start() -> None:
+        auto_extract.maybe_start(root, tmp_path / "claude", tmp_path, "X", "id")
+
+    start()
+    assert launches() == 1
+    clock.now += auto_extract.REVIEW_CLAIM_SECONDS - 1
+    start()
+    assert launches() == 1
+    clock.now += 1
+    start()
+    assert launches() == 2
+    # A pending window earns only the hourly claim, and only while recent runs learn something and none fails.
+    for state in (
+        ReviewState(policy=REVIEW_VERSION, success_at=clock.now, pending_count=WINDOW_FILL_COUNT, idle_runs=3),
+        ReviewState(policy=REVIEW_VERSION, success_at=clock.now, pending_count=WINDOW_FILL_COUNT, failures=1),
+        ReviewState(policy="review-v1", success_at=clock.now, pending_count=WINDOW_FILL_COUNT),
+        ReviewState(policy=REVIEW_VERSION, success_at=clock.now, pending_count=WINDOW_FILL_COUNT - 1),
+    ):
+        save_state(root, "id", state)
+        clock.now += auto_extract.REVIEW_CLAIM_SECONDS
+        before = launches()
+        start()
+        assert launches() == before
+    save_state(
+        root,
+        "id",
+        ReviewState(
+            policy=REVIEW_VERSION,
+            success_at=clock.now - auto_extract.REVIEW_INTERVAL_SECONDS,
+            pending_count=WINDOW_FILL_COUNT,
+        ),
+    )
+    start()
+    assert launches() == 3
+
+
+def run_wrapper(tmp_path: Path, label: str, job: list[str]) -> Path:
+    status = tmp_path / "job.status"
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", auto_extract._JOB_WRAPPER, str(status), label, *job],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
+    return status
+
+
+@pytest.mark.parametrize(
+    ("job", "expected"),
+    [
+        (["{python}", "-c", "raise SystemExit(0)"], 0),
+        (["{python}", "-c", "import missing_module_for_wrapper_test"], 1),
+        (["{python}", "-c", "raise SystemExit(3)"], 3),
+        (["{tmp}/no-such-interpreter"], 127),
+    ],
+)
+def test_wrapper_records_the_jobs_exit_code_even_when_it_cannot_start(
+    tmp_path: Path, job: list[str], expected: int
+) -> None:
+    argv = [part.replace("{python}", sys.executable).replace("{tmp}", str(tmp_path)) for part in job]
+    status = run_wrapper(tmp_path, "memory review", argv)
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert set(data) == {"label", "exit_code", "finished"}
+    assert data["label"] == "memory review" and data["exit_code"] == expected
+    if sys.platform != "win32":
+        assert status.stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "job.status.tmp").exists()
+
+
+def test_launch_names_the_status_file_after_the_log(tmp_path: Path, launcher: Launcher) -> None:
+    root = tmp_path / "memory"
+    auto_extract.maybe_start(root, tmp_path / "claude", tmp_path, "X", "project")
+    logs = root / "auto-extract" / "logs"
+    (log,) = list(logs.glob("*.log"))
+    assert launcher.wrappers == [(str(log.with_suffix(".status")), "Claude Code extraction")]
+
+
+def plant_status(root: Path, name: str, data: object) -> None:
+    logs = root / "auto-extract" / "logs"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    plant_owner_only_bytes(logs / f"{name}.status", json.dumps(data).encode("utf-8"))
+
+
+def test_failed_jobs_are_runs_that_did_not_finish_normally_within_a_week(tmp_path: Path) -> None:
+    root = tmp_path / "memory"
+    now = 1_000_000.0
+    for name, code in [("ok", 0), ("limits", 2), ("failed", 1), ("interrupted", 130), ("terminated", -15)]:
+        plant_status(root, name, {"label": name, "exit_code": code, "finished": now - 60})
+    plant_status(root, "killed", {"label": "killed", "exit_code": -9, "finished": now - 30})
+    plant_status(root, "old", {"label": "old", "exit_code": 1, "finished": now - auto_extract.FAILURE_NOTICE_SECONDS})
+    plant_status(root, "future", {"label": "future", "exit_code": 1, "finished": now + 60})
+    plant_status(root, "malformed", {"label": "malformed", "exit_code": True, "finished": now})
+    plant_status(root, "list", [1])
+    failures = auto_extract.failed_jobs(root, now)
+    assert [(failure.label, failure.exit_code) for failure in failures] == [
+        ("failed", 1),
+        ("limits", 2),
+        ("killed", -9),
+    ]
+    assert failures[0].log == root / "auto-extract" / "logs" / "failed.log"
+    assert auto_extract.failed_jobs(tmp_path / "missing", now) == ()
+
+
+def test_failure_notice_lists_each_failure_on_its_own_line(tmp_path: Path) -> None:
+    first = auto_extract.JobFailure("Claude Code extraction", 1, 0.0, tmp_path / "a.log")
+    second = auto_extract.JobFailure("memory review", 3, 0.0, tmp_path / "b.log")
+    lines = auto_extract.failure_notice((first, second)).splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("Memory Claude Code extraction failed with exit code 1 at ")
+    assert lines[1].endswith(f"Log: {tmp_path / 'b.log'}")
+    assert auto_extract.failure_notice(()) is None

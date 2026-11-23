@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -42,21 +44,26 @@ from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.memory.names import MEMORY_TOOL_NAMES
 from chrys.service.memory.operations import MemoryReader, MemoryWriter, SaveRequest
 from chrys.service.memory.render import (
-    render_catalog,
     render_deleted,
     render_entry,
     render_error,
     render_saved,
     render_search,
+    render_topic,
     render_withdrawn,
+    render_workspace_catalog,
 )
+from chrys.service.memory.rules import rules_for
 from chrys.service.memory.storage.file_change_log import FileChangeLog
 from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.store import MemoryOperationError, MemoryStore
 from chrys.service.memory.tuning import V0, MemoryTuning, load_active
+from chrys.service.memory.usage import UsageRecord, usage_for, usage_timestamp
 
 if TYPE_CHECKING:
     from chrys.service.memory.change_log import ChangeLog
+
+logger = logging.getLogger(__name__)
 
 
 def _result(text: str, *, error: bool = False) -> CallToolResult:
@@ -82,6 +89,7 @@ class MemoryTools:
         self.context = context
         self.change_log = change_log
         self.tuning = tuning
+        self._recall_session = uuid4().hex
 
     async def call(self, name: str, arguments: object, metadata: Mapping[str, object] | None) -> CallToolResult:
         """Keep claim errors separate from source construction and unexpected failures."""
@@ -130,11 +138,40 @@ class MemoryTools:
                     else None,
                 )
                 if isinstance(request, ReadRequest):
-                    text = render_entry(await reader.read(request.ref))
+                    stored = await reader.read(request.ref)
+                    text = render_entry(stored)
+                    usage = usage_for(self.store)
+                    if usage is not None:
+                        try:
+                            await usage.record(
+                                [
+                                    UsageRecord(
+                                        request.ref, stored.version, "recalled", usage_timestamp(), self._recall_session
+                                    )
+                                ]
+                            )
+                        except Exception:
+                            logger.warning("Memory recall could not be recorded; the read result stands.")
                 elif isinstance(request, SearchRequest):
                     text = render_search(await reader.search(request.query, request.scope, request.cursor))
                 elif isinstance(request, CatalogRequest):
-                    text = render_catalog(await reader.catalog(), tuning=self.tuning) or EMPTY_CATALOG
+                    snapshot = await reader.catalog()
+                    usage = usage_for(self.store)
+                    latest_used = (await usage.read()).latest_used if usage is not None else None
+                    rules = rules_for(self.store, reading.project)
+                    rule_refs = (
+                        await rules.read((*snapshot.project, *snapshot.global_))
+                        if rules is not None and request.topic is None
+                        else ()
+                    )
+                    text = (
+                        render_topic(snapshot, request.topic, latest_used)
+                        if request.topic is not None
+                        else render_workspace_catalog(
+                            snapshot, rules=rule_refs, tuning=self.tuning, latest_used=latest_used
+                        )
+                        or EMPTY_CATALOG
+                    )
                 else:
                     raise RuntimeError("Unhandled memory request.")
             return _result(text)
@@ -169,7 +206,7 @@ def create_server(
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        return tool_definitions(writable=mode == "read-write")
+        return tool_definitions(writable=mode == "read-write", topic=True)
 
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, object]) -> CallToolResult:
