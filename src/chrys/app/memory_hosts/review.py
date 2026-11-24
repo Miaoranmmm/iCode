@@ -1588,7 +1588,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         sys.stdout.write(json.dumps(asdict(report)) + "\n")
         # A paused review still fails: it stopped retrying after repeated failures, and the notice must stay up.
-        failing = {"failed", "paused", "catalog_too_large", "run_lock_timeout", "already_running"}
+        # already_running is not: another review of this project is doing the work.
+        failing = {"failed", "paused", "catalog_too_large", "run_lock_timeout"}
         return 1 if report.status in failing else 0
     except (ExtractionError, MemoryOperationError) as error:
         sys.stderr.write(f"{error.kind}: Memory review could not start.\n")

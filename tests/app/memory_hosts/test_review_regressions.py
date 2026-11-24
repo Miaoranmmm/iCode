@@ -269,7 +269,14 @@ def test_main_preserves_os_error_reason(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize(
     ("status", "exit_code"),
-    [("completed", 0), ("nothing_to_review", 0), ("completed_with_gaps", 0), ("paused", 1), ("failed", 1)],
+    [
+        ("completed", 0),
+        ("nothing_to_review", 0),
+        ("completed_with_gaps", 0),
+        ("already_running", 0),
+        ("paused", 1),
+        ("failed", 1),
+    ],
 )
 def test_main_exit_code_marks_a_paused_review_as_failing(tmp_path, monkeypatch, capsys, status, exit_code):
     from types import SimpleNamespace
