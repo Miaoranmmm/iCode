@@ -50,7 +50,7 @@ class _HistoryNode:
 
 
 class _HistoryChain:
-    """Bridge compact boundaries only through physical, provable occurrences."""
+    """Bridge compact boundaries through proven occurrences, or stop at unavailable head history."""
 
     def __init__(self, snapshot: HistorySnapshot) -> None:
         self.nodes: dict[_Occurrence, _HistoryNode] = {}
@@ -106,20 +106,17 @@ class _HistoryChain:
     def parent(self, node: _HistoryNode) -> _Occurrence | None:
         if not _boundary(node.record):
             return self._plain_parent(node)
+        metadata = object_value(node.record.get("compactMetadata")) or {}
         logical = node.record.get("logicalParentUuid")
         if logical is None:
-            metadata = object_value(node.record.get("compactMetadata")) or {}
             logical = metadata.get("logicalParentUuid")
-        if not isinstance(logical, str) or not logical:
-            raise HistoryError(
-                "missing_compact_bridge",
-                details=(
-                    ("boundary_position", str(node.position)),
-                    ("target_position", "null"),
-                    ("returns_to_boundary", "unknown"),
-                ),
-            )
-        targets = [item for item in self.nodes.values() if item.key.uuid == logical]
+        preserved = object_value(metadata.get("preservedSegment")) or {}
+        targets: list[_HistoryNode] = []
+        for candidate in (logical, preserved.get("tailUuid")):
+            if isinstance(candidate, str) and candidate:
+                targets = [item for item in self.nodes.values() if item.key.uuid == candidate]
+                if targets:
+                    break
         before = [item for item in targets if item.position < node.position and item.key.segment < node.key.segment]
         if before:
             return max(before, key=lambda item: item.position).key
@@ -131,10 +128,10 @@ class _HistoryChain:
             ("target_position", str(target.position) if target is not None else "null"),
             ("returns_to_boundary", returns),
         )
-        if target is None:
-            raise HistoryError("missing_compact_bridge", details=details)
         prior = [item for item in self.nodes.values() if item.position < node.position]
-        if prior or target.key.segment != node.key.segment or returns != "yes":
+        if target is None and prior:
+            raise HistoryError("missing_compact_bridge", details=details)
+        if target is not None and (prior or target.key.segment != node.key.segment or returns != "yes"):
             raise HistoryError("unknown_head_boundary", details=details)
         diagnostic = ScanDiagnostic("head_boundary", details=details)
         if diagnostic not in self.diagnostics:

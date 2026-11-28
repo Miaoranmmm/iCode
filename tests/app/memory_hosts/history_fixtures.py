@@ -42,14 +42,20 @@ def claude_assistant(item: str, parent: str | None, **fields: object) -> JsonObj
     }
 
 
-def compact(item: str, logical: str) -> JsonObject:
+def compact(item: str, logical: str, *, preserved: Sequence[str] = (), anchor: str | None = None) -> JsonObject:
+    metadata: JsonObject = {"preservedMessages": {"allUuids": [logical]}}
+    if preserved:
+        metadata = {
+            "preservedSegment": {"headUuid": preserved[0], "anchorUuid": anchor, "tailUuid": preserved[-1]},
+            "preservedMessages": {"anchorUuid": anchor, "uuids": list(preserved), "allUuids": [*preserved, logical]},
+        }
     return {
         "type": "system",
         "subtype": "compact_boundary",
         "uuid": item,
         "parentUuid": None,
         "logicalParentUuid": logical,
-        "compactMetadata": {"preservedMessages": {"allUuids": [logical]}},
+        "compactMetadata": metadata,
     }
 
 

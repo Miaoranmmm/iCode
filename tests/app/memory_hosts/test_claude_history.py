@@ -225,10 +225,127 @@ def test_back_bridge_uses_original_occurrence_before_replayed_uuid(tmp_path: Pat
     assert "head_boundary" not in kinds(notes)
 
 
+def test_new_compact_mid_file_bridges_to_preserved_tail(tmp_path: Path) -> None:
+    source, notes = decode(
+        tmp_path,
+        [
+            claude_user("root", "First rule"),
+            claude_user("head", "Second rule", "root"),
+            claude_assistant("call", "head"),
+            claude_user("tail", [{"type": "tool_result", "tool_use_id": "read", "content": "Synthetic"}], "call"),
+            compact("boundary", "unwritten", preserved=["head", "call", "tail"], anchor="summary"),
+            {"type": "attachment", "uuid": "context", "parentUuid": "boundary"},
+            claude_user("summary", "Compact summary", "context", isCompactSummary=True),
+            {"type": "attachment", "uuid": "after-summary", "parentUuid": "summary"},
+            claude_user("new", "Third rule", "after-summary"),
+            claude_assistant("done", "new"),
+        ],
+    )
+    assert source is not None
+    assert [
+        (message.item, message.position, message.fragments) for message in source.messages if message.kind == "user"
+    ] == [
+        ("root", 1, ("First rule",)),
+        ("head", 2, ("Second rule",)),
+        ("new", 9, ("Third rule",)),
+    ]
+    assert "head_boundary" not in kinds(notes)
+    assert "earlier_history_unavailable" not in kinds(notes)
+
+
+def test_new_compact_head_uses_forward_preserved_tail(tmp_path: Path) -> None:
+    source, notes = decode(
+        tmp_path,
+        [
+            {"type": "file-history-snapshot"},
+            compact("boundary", "unwritten", preserved=["head", "call", "tail"], anchor="summary"),
+            {"type": "attachment", "uuid": "context", "parentUuid": "boundary"},
+            claude_user("summary", "Compact summary", "context", isCompactSummary=True),
+            claude_assistant("head", "summary"),
+            claude_assistant("call", "head"),
+            claude_user("tail", [{"type": "tool_result", "tool_use_id": "read", "content": "Synthetic"}], "call"),
+            {"type": "attachment", "uuid": "after-tail", "parentUuid": "tail"},
+            claude_user("new", "New rule", "after-tail"),
+            claude_assistant("done", "new"),
+        ],
+    )
+    assert source is not None
+    assert [(message.item, message.position) for message in source.messages if message.kind == "user"] == [("new", 9)]
+    heads = [note for note in notes if note.kind == "head_boundary"]
+    assert len(heads) == 1
+    assert dict(heads[0].details) == {"boundary_position": "2", "target_position": "7", "returns_to_boundary": "yes"}
+    assert sum(note.kind == "earlier_history_unavailable" for note in notes) == 1
+
+
+@pytest.mark.parametrize("new_format", [False, True])
+def test_head_without_any_bridge_starts_at_boundary(tmp_path: Path, new_format: bool) -> None:
+    boundary = (
+        compact("boundary", "missing", preserved=["missing-head", "missing-tail"], anchor="missing-summary")
+        if new_format
+        else compact("boundary", "missing")
+    )
+    source, notes = decode(tmp_path, [boundary, claude_user("u", "Rule", "boundary")])
+    assert source is not None
+    assert [
+        (message.item, message.position, message.fragments) for message in source.messages if message.kind == "user"
+    ] == [
+        ("u", 2, ("Rule",)),
+    ]
+    heads = [note for note in notes if note.kind == "head_boundary"]
+    assert len(heads) == 1
+    assert dict(heads[0].details) == {
+        "boundary_position": "1",
+        "target_position": "null",
+        "returns_to_boundary": "unknown",
+    }
+    assert sum(note.kind == "earlier_history_unavailable" for note in notes) == 1
+
+
+@pytest.mark.parametrize("nested_logical", [False, True])
+def test_logical_parent_wins_over_a_different_preserved_tail(tmp_path: Path, nested_logical: bool) -> None:
+    boundary = compact("boundary", "logical", preserved=["tail"], anchor="summary")
+    if nested_logical:
+        boundary.pop("logicalParentUuid")
+        boundary["compactMetadata"] = {
+            "logicalParentUuid": "logical",
+            "preservedSegment": {"headUuid": "tail", "anchorUuid": "summary", "tailUuid": "tail"},
+            "preservedMessages": {"anchorUuid": "summary", "uuids": ["tail"], "allUuids": ["tail", "logical"]},
+        }
+    source, notes = decode(
+        tmp_path,
+        [
+            claude_user("logical", "Chosen original"),
+            claude_user("tail", "Other original", "logical"),
+            boundary,
+            claude_user("new", "New rule", "boundary"),
+        ],
+    )
+    assert source is not None
+    assert [(message.item, message.position) for message in source.messages if message.kind == "user"] == [
+        ("logical", 1),
+        ("new", 4),
+    ]
+    assert "head_boundary" not in kinds(notes)
+
+
+@pytest.mark.parametrize("preserved", [None, "invalid", [], {}, {"tailUuid": 42}, {"tailUuid": ""}])
+def test_malformed_preserved_segment_cannot_bridge_a_mid_file_gap(tmp_path: Path, preserved: object) -> None:
+    boundary = compact("boundary", "missing")
+    boundary["compactMetadata"] = {"preservedSegment": preserved}
+    source, notes = decode(
+        tmp_path, [claude_user("prior", "Prior rule"), boundary, claude_user("u", "Rule", "boundary")]
+    )
+    assert source is None and "missing_compact_bridge" in kinds(notes)
+
+
 @pytest.mark.parametrize(
     "records, expected",
     [
-        ([compact("boundary", "missing"), claude_user("u", "Rule", "boundary")], "missing_compact_bridge"),
+        ([compact("boundary", "missing"), claude_user("u", "Rule", "boundary")], "no_error"),
+        (
+            [claude_user("prior", "Prior"), compact("boundary", "missing"), claude_user("u", "Rule", "boundary")],
+            "missing_compact_bridge",
+        ),
         (
             [claude_user("prior", "Prior"), compact("boundary", "target"), claude_user("target", "Rule", "boundary")],
             "unknown_head_boundary",
@@ -563,7 +680,11 @@ async def test_decoder_rejections_never_run_the_project_mapping_check(tmp_path: 
     elif shape == "unsupported_entrypoint":
         records = [claude_user("own", "Own rule.", entrypoint="sdk", cwd=missing)]
     else:
-        records = [compact("boundary", "missing"), claude_user("own", "Own rule.", "boundary", cwd=missing)]
+        records = [
+            claude_user("prior", "Prior rule.", cwd=missing),
+            compact("boundary", "missing"),
+            claude_user("own", "Own rule.", "boundary", cwd=missing),
+        ]
     await asyncio.to_thread(write_jsonl, tmp_path / f"{SESSION}.jsonl", records)
     scanned = await ClaudeHistoryReader(tmp_path, holder=FixedHolder()).scan(PROJECT)
     assert scanned.sessions == () and shape in kinds(scanned.diagnostics)
