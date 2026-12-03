@@ -7,14 +7,21 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import ntpath
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
 from chrys.app.memory_hosts.context import SOURCE_UNAVAILABLE
+from chrys.app.memory_hosts.host_process import (
+    HostKey,
+    ProcessInfo,
+    ProcessTree,
+    SystemProcessTree,
+    executable_matches,
+    find_host_matching,
+    verify_host_matching,
+)
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
     read_owner_verified_bounded,
@@ -34,14 +41,6 @@ DELIVERY_LIMIT = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
-class HostKey:
-    """A process identity that cannot survive PID reuse."""
-
-    pid: int
-    started_us: int
-
-
-@dataclass(frozen=True, slots=True)
 class Registration:
     """Only the current host's source locator and session workspace."""
 
@@ -50,68 +49,40 @@ class Registration:
     project_dir: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class ProcessInfo:
-    """The executable and real parent of one inspected process."""
+_CLAUDE_NAMES = frozenset({"claude", "claude.exe"})
 
-    pid: int
-    ppid: int
-    exe: str
-    started_us: int
-    argv: tuple[str, ...] | None
-
-
-class ProcessTree(Protocol):
-    """Inspect a live process, returning None when its identity is unavailable."""
-
-    def inspect(self, pid: int) -> ProcessInfo | None: ...
-
-
-class SystemProcessTree:
-    """Read process facts from psutil without trusting argv to identify a host."""
-
-    def inspect(self, pid: int) -> ProcessInfo | None:
-        import psutil
-
-        try:
-            process = psutil.Process(pid)
-            with process.oneshot():
-                started_us = int(process.create_time() * 1_000_000)
-                exe = process.exe()
-                ppid = process.ppid()
-                try:
-                    argv = tuple(process.cmdline())
-                except psutil.AccessDenied:
-                    argv = None
-            if not process.is_running():
-                return None
-            return ProcessInfo(pid, ppid, exe, started_us, argv)
-        except psutil.Error:
-            return None
+# Re-exported so every existing host module keeps one import site.
+__all__ = [
+    "DELIVERY_LIMIT",
+    "REGISTRATION_LIMIT",
+    "DeliveryState",
+    "HostKey",
+    "ProcessInfo",
+    "ProcessTree",
+    "Registration",
+    "Registry",
+    "SessionProject",
+    "SystemProcessTree",
+    "bind_session_project",
+    "config_roots",
+    "find_host",
+    "project_directory",
+    "verify_host",
+]
 
 
 def _is_claude(exe: str) -> bool:
-    return ntpath.basename(exe).casefold() in {"claude", "claude.exe"}
+    return executable_matches(exe, _CLAUDE_NAMES)
 
 
 def find_host(tree: ProcessTree, pid: int | None = None) -> HostKey | None:
     """Find the nearest executable Claude ancestor, including across wrappers."""
-    current = tree.inspect(os.getpid() if pid is None else pid)
-    seen: set[int] = set()
-    while current is not None:
-        seen.add(current.pid)
-        if current.ppid <= 0 or current.ppid in seen:
-            return None
-        current = tree.inspect(current.ppid)
-        if current is not None and _is_claude(current.exe):
-            return HostKey(current.pid, current.started_us)
-    return None
+    return find_host_matching(tree, pid, matches=_is_claude)
 
 
 def verify_host(tree: ProcessTree, key: HostKey) -> bool:
     """Check the frozen host directly, without choosing another ancestor."""
-    process = tree.inspect(key.pid)
-    return process is not None and process.started_us == key.started_us and _is_claude(process.exe)
+    return verify_host_matching(tree, key, matches=_is_claude)
 
 
 def config_roots(tree: ProcessTree, key: HostKey) -> tuple[str, ...] | None:

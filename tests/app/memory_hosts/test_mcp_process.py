@@ -23,8 +23,17 @@ from mcp import ClientSession, types
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.memory import create_client_server_memory_streams
 
+from chrys.app.memory_hosts.antigravity.registry import AntigravityRegistry
 from chrys.app.memory_hosts.claude_code.registry import HostKey, Registration, Registry
-from chrys.app.memory_hosts.context import ReadContext, WriteContext
+from chrys.app.memory_hosts.context import (
+    ANTIGRAVITY_INSTRUCTIONS,
+    ANTIGRAVITY_READ_ONLY_INSTRUCTIONS,
+    ANTIGRAVITY_READ_ONLY_REASON,
+    ANTIGRAVITY_SOURCE_UNAVAILABLE,
+    ReadContext,
+    WriteContext,
+)
+from chrys.app.memory_hosts.host_process import ProcessInfo
 from chrys.app.memory_hosts.mcp_server import create_server
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.memory.project import bind_project
@@ -32,6 +41,30 @@ from chrys.service.memory.storage.file_store import FileMemoryStore
 from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryEntryDraft, Quote
 from chrys.service.memory.usage import UsageLog
 from chrys.service.memory.verification import ConversationView
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    SESSION as AGY_SESSION,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    append_rows,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    call as agy_call,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    generic as agy_generic,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    planner as agy_planner,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    ticket as agy_ticket,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    user as agy_user,
+)
+from tests.app.memory_hosts.test_antigravity_conversation import (
+    write_rows as write_agy_rows,
+)
 from tests.support.paths import SRC_ROOT
 from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
@@ -94,12 +127,80 @@ def captured_children(monkeypatch: pytest.MonkeyPatch) -> list[psutil.Process]:
     return children
 
 
-def _params(child: _ChildEnvironment, host: str) -> StdioServerParameters:
+def _params(child: _ChildEnvironment, host: str, mode: str = "read-only") -> StdioServerParameters:
     return StdioServerParameters(
         command=sys.executable,
-        args=["-m", "chrys.app.memory_hosts.mcp_server", "--host", host, "--mode", "read-only"],
+        args=["-m", "chrys.app.memory_hosts.mcp_server", "--host", host, "--mode", mode],
         env=child.env,
         cwd=child.workdir,
+    )
+
+
+_AGY_HOST = HostKey(20, 1_700_000)
+_AGY_SERVER = "chrys-memory_memory"
+
+
+class _AntigravityTree:
+    def inspect(self, pid: int) -> ProcessInfo | None:
+        if pid == _AGY_HOST.pid:
+            return ProcessInfo(_AGY_HOST.pid, 0, "/fixtures/agy", _AGY_HOST.started_us, ("agy",))
+        return None
+
+
+def _antigravity_params(child: _ChildEnvironment, mode: str) -> StdioServerParameters:
+    return StdioServerParameters(
+        command=sys.executable,
+        args=[
+            str(Path(__file__).with_name("mcp_antigravity_runner.py")),
+            "--host",
+            "antigravity",
+            "--mode",
+            mode,
+        ],
+        env=child.env,
+        cwd=child.workdir,
+    )
+
+
+def _antigravity_meta(session: str, artifacts: Path, step: int) -> dict[str, object]:
+    return {
+        "antigravity.google/conversation_id": session,
+        "antigravity.google/root_conversation_id": session,
+        "antigravity.google/artifacts_dir": str(artifacts),
+        "progressToken": f"trajectory:{step}",
+    }
+
+
+def _antigravity_transcript(child: _ChildEnvironment, session: str, rows: list[dict[str, object]]) -> tuple[Path, Path]:
+    artifacts = child.workdir / "brain" / session
+    path = artifacts / ".system_generated" / "logs" / "transcript_full.jsonl"
+    path.parent.mkdir(parents=True)
+    write_agy_rows(path, rows)
+    return artifacts, path
+
+
+def _issue_antigravity_ticket(
+    child: _ChildEnvironment,
+    path: Path,
+    artifacts: Path,
+    step: int,
+    *,
+    tool: str,
+    arguments: object | None = None,
+    session: str = AGY_SESSION,
+) -> None:
+    AntigravityRegistry(child.memory_root).issue_ticket(
+        _AntigravityTree(),
+        agy_ticket(
+            path,
+            artifacts,
+            step,
+            tool=tool,
+            arguments=arguments,
+            session=session,
+            project=str(child.workdir),
+            server=_AGY_SERVER,
+        ),
     )
 
 
@@ -493,3 +594,303 @@ async def test_real_claude_stdio_withdraw_uses_verified_timestamp_and_session_so
     )
     assert [(record["operation"], record["source"]) for record in records] == [("withdraw", source_session)]
     assert len(captured_children) == 1 and not captured_children[0].is_running()
+
+
+async def test_real_antigravity_stdio_read_only_reads_with_a_ticket_and_refuses_writes(
+    child_environment: _ChildEnvironment, captured_children: list[psutil.Process]
+) -> None:
+    child = child_environment
+    store = FileMemoryStore(child.memory_root)
+    created = await store.create(
+        GLOBAL_SCOPE,
+        MemoryEntryDraft(
+            type="intent",
+            title="Keep answers concise",
+            body="Keep answers concise across projects.",
+            written_by="user",
+            quotes=(Quote(text="Keep answers concise across projects.", via="cli"),),
+        ),
+    )
+    project = await asyncio.to_thread(bind_project, str(child.workdir))
+    project_entry = await store.create(
+        project,
+        MemoryEntryDraft(
+            type="intent",
+            title="Use the workspace formatter",
+            body="Use the workspace formatter before sharing a patch.",
+            written_by="user",
+            quotes=(Quote(text="Use the workspace formatter.", via="cli"),),
+        ),
+    )
+    session = AGY_SESSION
+    artifacts, path = _antigravity_transcript(
+        child,
+        session,
+        [
+            agy_user(0, "Keep answers concise across projects."),
+            agy_planner(1, (agy_call("memory_catalog"),)),
+        ],
+    )
+    _issue_antigravity_ticket(child, path, artifacts, 2, tool="memory_catalog")
+    with anyio.fail_after(ENGINE_TURN_TIMEOUT):
+        async with (
+            stdio_client(_antigravity_params(child, "read-only"), errlog=child.stderr) as (read_stream, write_stream),
+            ClientSession(
+                read_stream, write_stream, read_timeout_seconds=timedelta(seconds=ENGINE_TURN_TIMEOUT)
+            ) as session_client,
+        ):
+            initialized = await session_client.initialize()
+            assert initialized.instructions == ANTIGRAVITY_READ_ONLY_INSTRUCTIONS
+            listed = await session_client.list_tools()
+            assert {tool.name for tool in listed.tools} == {"memory_read", "memory_search", "memory_catalog"}
+            plain = await session_client.call_tool("memory_catalog", {})
+            assert plain.isError is False
+            assert created.ref in _text(plain)
+            assert project_entry.ref not in _text(plain)
+            ticketed = await session_client.call_tool(
+                "memory_catalog", {}, meta=_antigravity_meta(session, artifacts, 2)
+            )
+            assert ticketed.isError is False
+            assert created.ref in _text(ticketed) and project_entry.ref in _text(ticketed)
+            rejected = await session_client.call_tool(
+                "memory_save",
+                {"type": "intent", "title": "T", "body": "B", "user_quotes": [{"text": "x"}]},
+                meta={"antigravity.google/conversation_id": session},
+            )
+            assert rejected.isError is True
+            assert _text(rejected) == f"Error: {ANTIGRAVITY_READ_ONLY_REASON}"
+            append_rows(
+                path,
+                [agy_generic(2, "catalog output"), agy_planner(3, (agy_call("memory_read", {"ref": created.ref}),))],
+            )
+            _issue_antigravity_ticket(child, path, artifacts, 4, tool="memory_read", arguments={"ref": created.ref})
+            read = await session_client.call_tool(
+                "memory_read", {"ref": created.ref}, meta=_antigravity_meta(session, artifacts, 4)
+            )
+            assert read.isError is False
+            assert created.ref in _text(read) and created.version in _text(read)
+    assert len(captured_children) == 1
+    assert not captured_children[0].is_running()
+    assert len(await store.list_entries(GLOBAL_SCOPE)) == 1
+    assert len(await store.list_entries(project)) == 1
+    recalled = await asyncio.to_thread(_change_records, child.memory_root / "usage.jsonl")
+    assert [(record["ref"], record["verdict"], record["source"]) for record in recalled] == [
+        (created.ref, "recalled", session)
+    ]
+
+
+async def test_real_antigravity_stdio_read_write_verifies_the_transcript_and_logs_the_session(
+    child_environment: _ChildEnvironment, captured_children: list[psutil.Process]
+) -> None:
+    child = child_environment
+    store = FileMemoryStore(child.memory_root)
+    project = await asyncio.to_thread(bind_project, str(child.workdir))
+    session = AGY_SESSION
+    save = {
+        "type": "intent",
+        "title": "Use the formatter",
+        "body": "Use the project formatter before sharing changes.",
+        "user_quotes": [{"text": "Remember to use the formatter."}],
+    }
+    artifacts, path = _antigravity_transcript(
+        child,
+        session,
+        [
+            agy_user(0, "Remember to use the formatter."),
+            agy_planner(1, (agy_call("memory_save", save),)),
+        ],
+    )
+    _issue_antigravity_ticket(child, path, artifacts, 2, tool="memory_save", arguments=save)
+    with anyio.fail_after(ENGINE_TURN_TIMEOUT):
+        async with (
+            stdio_client(_antigravity_params(child, "read-write"), errlog=child.stderr) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session_client,
+        ):
+            initialized = await session_client.initialize()
+            assert initialized.instructions == ANTIGRAVITY_INSTRUCTIONS
+            saved = await session_client.call_tool("memory_save", save, meta=_antigravity_meta(session, artifacts, 2))
+            assert saved.isError is False
+            entries = await store.list_entries(project)
+            assert len(entries) == 1
+            entry = entries[0]
+            assert [(quote.text, quote.session, quote.item) for quote in entry.entry.quotes] == [
+                ("Remember to use the formatter.", session, "step-0@1")
+            ]
+
+            read_arguments = {"ref": entry.entry.ref}
+            append_rows(
+                path,
+                [agy_generic(2, "Saved."), agy_planner(3, (agy_call("memory_read", read_arguments),))],
+            )
+            _issue_antigravity_ticket(child, path, artifacts, 4, tool="memory_read", arguments=read_arguments)
+            read = await session_client.call_tool(
+                "memory_read", read_arguments, meta=_antigravity_meta(session, artifacts, 4)
+            )
+            assert read.isError is False
+            assert entry.entry.ref in _text(read) and session in _text(read)
+
+            withdraw = {
+                "ref": entry.entry.ref,
+                "version": entry.version,
+                "user_quote": "The formatter rule no longer applies.",
+            }
+            append_rows(
+                path,
+                [
+                    agy_generic(4, "read output"),
+                    {**agy_user(5, "The formatter rule no longer applies."), "created_at": "2026-11-11T12:00:00Z"},
+                    agy_planner(6, (agy_call("memory_withdraw", withdraw),)),
+                ],
+            )
+            _issue_antigravity_ticket(child, path, artifacts, 7, tool="memory_withdraw", arguments=withdraw)
+            withdrawn = await session_client.call_tool(
+                "memory_withdraw", withdraw, meta=_antigravity_meta(session, artifacts, 7)
+            )
+            assert withdrawn.isError is False
+            assert (await store.get(project, entry.entry.ref)).entry.status == "withdrawn"
+
+            second_save = {
+                "type": "intent",
+                "title": "Use the linter",
+                "body": "Use the workspace linter before sharing changes.",
+                "user_quotes": [{"text": "Remember the linter."}],
+            }
+            append_rows(
+                path,
+                [
+                    agy_generic(7, "Withdrawn."),
+                    agy_user(8, "Remember the linter."),
+                    agy_planner(9, (agy_call("memory_save", second_save),)),
+                ],
+            )
+            _issue_antigravity_ticket(child, path, artifacts, 10, tool="memory_save", arguments=second_save)
+            second = await session_client.call_tool(
+                "memory_save", second_save, meta=_antigravity_meta(session, artifacts, 10)
+            )
+            assert second.isError is False
+            live = [item for item in await store.list_entries(project) if item.entry.ref != entry.entry.ref]
+            assert len(live) == 1
+            forget = {
+                "ref": live[0].entry.ref,
+                "version": live[0].version,
+                "user_quote": "Forget the linter.",
+            }
+            append_rows(
+                path,
+                [
+                    agy_generic(10, "Saved."),
+                    agy_user(11, "Forget the linter."),
+                    agy_planner(12, (agy_call("memory_forget", forget),)),
+                ],
+            )
+            _issue_antigravity_ticket(child, path, artifacts, 13, tool="memory_forget", arguments=forget)
+            deleted = await session_client.call_tool(
+                "memory_forget", forget, meta=_antigravity_meta(session, artifacts, 13)
+            )
+            assert deleted.isError is False
+            assert _text(deleted).startswith("Deleted ")
+    assert len(captured_children) == 1
+    assert not captured_children[0].is_running()
+    records = await asyncio.to_thread(
+        _change_records, child.memory_root / "projects" / str(project.project_id) / "changes.jsonl"
+    )
+    assert [(record["operation"], record["source"]) for record in records] == [
+        ("create", session),
+        ("withdraw", session),
+        ("create", session),
+        ("delete", session),
+    ]
+    recalled = await asyncio.to_thread(_change_records, child.memory_root / "usage.jsonl")
+    assert [(record["ref"], record["source"]) for record in recalled] == [(entry.entry.ref, session)]
+
+
+async def test_antigravity_usage_keeps_each_conversation_apart(
+    child_environment: _ChildEnvironment, captured_children: list[psutil.Process]
+) -> None:
+    child = child_environment
+    store = FileMemoryStore(child.memory_root)
+    created = await store.create(
+        GLOBAL_SCOPE,
+        MemoryEntryDraft(
+            type="intent",
+            title="Keep answers concise",
+            body="Keep answers concise across projects.",
+            written_by="user",
+            quotes=(Quote(text="Keep answers concise across projects.", via="cli"),),
+        ),
+    )
+    sessions = (AGY_SESSION, "33333333-3333-4333-8333-333333333333")
+    payloads: list[dict[str, object]] = []
+    for session in sessions:
+        artifacts, path = _antigravity_transcript(
+            child,
+            session,
+            [
+                agy_user(0, f"Read {session}."),
+                agy_planner(1, (agy_call("memory_read", {"ref": created.ref}),)),
+            ],
+        )
+        _issue_antigravity_ticket(
+            child, path, artifacts, 2, tool="memory_read", arguments={"ref": created.ref}, session=session
+        )
+        payloads.append(_antigravity_meta(session, artifacts, 2))
+    with anyio.fail_after(ENGINE_TURN_TIMEOUT):
+        async with (
+            stdio_client(_antigravity_params(child, "read-only"), errlog=child.stderr) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session_client,
+        ):
+            await session_client.initialize()
+            for meta in payloads:
+                result = await session_client.call_tool("memory_read", {"ref": created.ref}, meta=meta)
+                assert result.isError is False
+    assert len(captured_children) == 1 and not captured_children[0].is_running()
+    recalled = await asyncio.to_thread(_change_records, child.memory_root / "usage.jsonl")
+    assert [record["source"] for record in recalled] == list(sessions)
+
+
+async def test_one_antigravity_ticket_is_consumed_by_only_one_process(
+    child_environment: _ChildEnvironment, captured_children: list[psutil.Process]
+) -> None:
+    child = child_environment
+    store = FileMemoryStore(child.memory_root)
+    created = await store.create(
+        GLOBAL_SCOPE,
+        MemoryEntryDraft(
+            type="intent",
+            title="Keep answers concise",
+            body="Keep answers concise across projects.",
+            written_by="user",
+            quotes=(Quote(text="Keep answers concise across projects.", via="cli"),),
+        ),
+    )
+    session = AGY_SESSION
+    artifacts, path = _antigravity_transcript(
+        child,
+        session,
+        [
+            agy_user(0, "Keep answers concise across projects."),
+            agy_planner(1, (agy_call("memory_read", {"ref": created.ref}),)),
+        ],
+    )
+    _issue_antigravity_ticket(child, path, artifacts, 2, tool="memory_read", arguments={"ref": created.ref})
+    meta = _antigravity_meta(session, artifacts, 2)
+    results: list[types.CallToolResult] = []
+
+    async def ask() -> None:
+        async with (
+            stdio_client(_antigravity_params(child, "read-only"), errlog=child.stderr) as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session_client,
+        ):
+            await session_client.initialize()
+            results.append(await session_client.call_tool("memory_read", {"ref": created.ref}, meta=meta))
+
+    with anyio.fail_after(ENGINE_TURN_TIMEOUT):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            tasks.start_soon(ask)
+    assert len(captured_children) == 2
+    assert all(not process.is_running() for process in captured_children)
+    assert len(results) == 2
+    assert len([result for result in results if result.isError is False]) == 1
+    failure = next(result for result in results if result.isError is True)
+    assert _text(failure) == f"Error: {ANTIGRAVITY_SOURCE_UNAVAILABLE}"

@@ -25,8 +25,13 @@ from chrys.app.memory_hosts.context import (
     EMPTY_CATALOG,
     READ_ONLY_REASON,
     SOURCE_UNAVAILABLE,
-    MemoryContextProvider,
+    ContextProvider,
+    HostPolicyProvider,
     Mode,
+    ReadContext,
+    VerifiedToolContextProvider,
+    WriteContext,
+    apply_guidance_strength,
 )
 from chrys.app.memory_hosts.schemas import (
     EXTRACTION_ONLY_TOOL_NAMES,
@@ -77,7 +82,7 @@ class MemoryTools:
         self,
         store: MemoryStore,
         mode: Mode,
-        context: MemoryContextProvider,
+        context: ContextProvider,
         *,
         change_log: ChangeLog | None = None,
         tuning: MemoryTuning = V0,
@@ -91,11 +96,30 @@ class MemoryTools:
         self.tuning = tuning
         self._recall_session = uuid4().hex
 
+    async def _read_context(self, name: str, arguments: object, metadata: Mapping[str, object] | None) -> ReadContext:
+        context = self.context
+        if isinstance(context, VerifiedToolContextProvider):
+            return await context.read_tool_context(name, arguments, metadata)
+        return await context.read_context(metadata)
+
+    async def _write_context(self, name: str, arguments: object, metadata: Mapping[str, object] | None) -> WriteContext:
+        context = self.context
+        if isinstance(context, VerifiedToolContextProvider):
+            return await context.write_tool_context(name, arguments, metadata)
+        return await context.write_context(metadata)
+
+    def _policy(self) -> tuple[str, str]:
+        """The host's own refusal texts, or the Claude defaults other hosts share."""
+        if isinstance(self.context, HostPolicyProvider):
+            return self.context.source_unavailable_message(), self.context.read_only_message()
+        return SOURCE_UNAVAILABLE, READ_ONLY_REASON
+
     async def call(self, name: str, arguments: object, metadata: Mapping[str, object] | None) -> CallToolResult:
         """Keep claim errors separate from source construction and unexpected failures."""
+        source_message, read_only_message = self._policy()
         try:
             if self.mode == "read-only" and name in MEMORY_TOOL_NAMES - READ_ONLY_TOOL_NAMES:
-                return _result("Error: " + READ_ONLY_REASON, error=True)
+                return _result("Error: " + read_only_message, error=True)
             if name in EXTRACTION_ONLY_TOOL_NAMES:
                 raise MemoryOperationError(
                     "memory_invalid_input", "This tool is available only during extraction review."
@@ -103,10 +127,10 @@ class MemoryTools:
             request = decode_request(name, arguments)
             if isinstance(request, (SaveRequest, ForgetRequest, WithdrawRequest)):
                 try:
-                    context = await self.context.write_context(metadata)
+                    context = await self._write_context(name, arguments, metadata)
                 except MemoryOperationError as error:
                     if error.kind == "memory_invalid_input":
-                        raise MemoryOperationError("memory_store_unavailable", SOURCE_UNAVAILABLE) from error
+                        raise MemoryOperationError("memory_store_unavailable", source_message) from error
                     raise
                 writer = MemoryWriter(
                     self.store,
@@ -129,7 +153,12 @@ class MemoryTools:
                         await writer.forget(request.ref, request.version, request.quote, context.view)
                     )
             else:
-                reading = await self.context.read_context(metadata)
+                try:
+                    reading = await self._read_context(name, arguments, metadata)
+                except MemoryOperationError as error:
+                    if error.kind == "memory_invalid_input":
+                        raise MemoryOperationError("memory_store_unavailable", source_message) from error
+                    raise
                 reader = MemoryReader(
                     self.store,
                     reading.project,
@@ -146,7 +175,11 @@ class MemoryTools:
                             await usage.record(
                                 [
                                     UsageRecord(
-                                        request.ref, stored.version, "recalled", usage_timestamp(), self._recall_session
+                                        request.ref,
+                                        stored.version,
+                                        "recalled",
+                                        usage_timestamp(),
+                                        reading.session_id or self._recall_session,
                                     )
                                 ]
                             )
@@ -184,24 +217,22 @@ class MemoryTools:
 def create_server(
     store: MemoryStore,
     mode: Mode,
-    context: MemoryContextProvider,
+    context: ContextProvider,
     *,
     change_log: ChangeLog | None = None,
     tuning: MemoryTuning = V0,
 ) -> Server:
     """Build the shared protocol; no writer exists on a read-only connection."""
     dispatch = MemoryTools(store, mode, context, change_log=change_log, tuning=tuning)
-    instructions = (
-        CODEX_INSTRUCTIONS
-        if isinstance(context, CodexProvider)
-        else CLAUDE_READ_ONLY_INSTRUCTIONS
-        if mode == "read-only"
-        else CLAUDE_INSTRUCTIONS
-    )
-    if tuning.guidance_strength == "describe":
-        instructions = instructions.replace("Read relevant entries with memory_read. ", "").replace(
-            ", and memory_read before relying on an entry.", "."
-        )
+    if isinstance(context, HostPolicyProvider):
+        instructions = context.instructions(mode)
+    elif isinstance(context, CodexProvider):
+        instructions = CODEX_INSTRUCTIONS
+    elif mode == "read-only":
+        instructions = CLAUDE_READ_ONLY_INSTRUCTIONS
+    else:
+        instructions = CLAUDE_INSTRUCTIONS
+    instructions = apply_guidance_strength(instructions, tuning)
     server = Server("chrys-memory", instructions=instructions)
 
     @server.list_tools()
@@ -226,8 +257,14 @@ async def _run(host: str, mode: Mode) -> None:
         sys.stderr.write("Memory tuning unavailable; using v0.\n")
         tuning = V0
     root = config_dir / "memory"
+    provider: ContextProvider
     if host == "codex":
-        provider: MemoryContextProvider = await asyncio.to_thread(CodexProvider)
+        provider = await asyncio.to_thread(CodexProvider)
+    elif host == "antigravity":
+        from chrys.app.memory_hosts.antigravity.provider import AntigravityProvider
+        from chrys.app.memory_hosts.antigravity.registry import AntigravityRegistry
+
+        provider = await asyncio.to_thread(AntigravityProvider, AntigravityRegistry(root))
     else:
         from chrys.app.memory_hosts.claude_code.provider import ClaudeCodeProvider
         from chrys.app.memory_hosts.claude_code.registry import Registry
@@ -242,7 +279,7 @@ async def _run(host: str, mode: Mode) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run only the explicitly selected host and public interactive mode."""
     parser = argparse.ArgumentParser(description="Memory MCP stdio server")
-    parser.add_argument("--host", required=True, choices=("claude-code", "codex"))
+    parser.add_argument("--host", required=True, choices=("claude-code", "codex", "antigravity"))
     parser.add_argument("--mode", required=True, choices=("read-write", "read-only"))
     args = parser.parse_args(argv)
     if args.host == "codex" and args.mode != "read-only":

@@ -29,6 +29,8 @@ from chrys.app.memory_hosts.claude_code.registry import (
     find_host,
     project_directory,
 )
+from chrys.app.memory_hosts.hook_io import STDIN_LIMIT as STDIN_LIMIT
+from chrys.app.memory_hosts.hook_io import read_hook_input
 from chrys.foundation.platform import get_platform
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.memory.operations import MemoryReader
@@ -39,29 +41,12 @@ from chrys.service.memory.storage.store import MemoryOperationError, MemoryStore
 from chrys.service.memory.tuning import V0, MemoryTuning, load_active
 from chrys.service.memory.usage import usage_for
 
-STDIN_LIMIT = 2 * 1024 * 1024
-_INPUT_CHUNK = 64 * 1024
 _SESSION_SOURCES = frozenset({"startup", "resume", "clear", "compact", "fork"})
 
 
 def read_input(stream: BinaryIO) -> Mapping[str, object] | None:
     """Drain oversized input to EOF without parsing a partial JSON object."""
-    chunks: list[bytes] = []
-    total = 0
-    oversized = False
-    while chunk := stream.read(_INPUT_CHUNK):
-        total += len(chunk)
-        if total > STDIN_LIMIT:
-            oversized = True
-            chunks.clear()
-        if not oversized:
-            chunks.append(chunk)
-    if oversized:
-        return None
-    value = json.loads(b"".join(chunks))
-    if not isinstance(value, dict):
-        raise ValueError("Hook input must be an object.")
-    return value
+    return read_hook_input(stream)
 
 
 async def handle_hook(
