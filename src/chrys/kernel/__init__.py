@@ -15,6 +15,7 @@ so importing service code here would create a cycle.
 from chrys.foundation.observability.gate import TELEMETRY_GATE, configure_telemetry
 
 from ._loop_recorder import LoopRecorder, LoopRecorderSnapshot
+from ._tool_execution import invoke_standalone_function
 from .agent import Agent
 from .client import (
     CONVERSATION_HANDLE_KEYS,
@@ -247,6 +248,7 @@ __all__ = [
     "included_messages",
     "included_token_count",
     "internal_side_call_scope",
+    "invoke_standalone_function",
     "is_image_content",
     "is_image_media_type",
     "is_local_history_conversation_id",

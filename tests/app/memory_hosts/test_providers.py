@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -15,6 +15,8 @@ import pytest
 
 from chrys.app.memory_hosts import codex
 from chrys.app.memory_hosts.claude_code import provider as claude_provider
+from chrys.app.memory_hosts.claude_code import registry as registry_module
+from chrys.app.memory_hosts.claude_code.conversation import CALL_NOT_RECORDED
 from chrys.app.memory_hosts.claude_code.provider import ClaudeCodeProvider
 from chrys.app.memory_hosts.claude_code.registry import (
     SOURCE_UNAVAILABLE,
@@ -201,7 +203,7 @@ async def test_registration_is_frozen_before_first_thread_suspension(
     assert source.registry.read_registration(source.host) == replacement
     with pytest.raises(MemoryOperationError) as failure:
         await provider.read_context(_META)
-    _assert_source_error(failure)
+    _assert_source_error(failure, CALL_NOT_RECORDED)
 
 
 @pytest.mark.parametrize("invalid", ["missing_id", "parent_session", "forked_copy"])
@@ -223,7 +225,7 @@ async def test_bad_call_anchor_never_falls_back_to_startup_workspace(
             await provider.write_context(_META)
         else:
             await provider.read_context(_META)
-    _assert_source_error(failure)
+    _assert_source_error(failure, CALL_NOT_RECORDED if invalid == "missing_id" else SOURCE_UNAVAILABLE)
 
 
 @pytest.mark.parametrize("workspace", ["none", "relative", "deleted"])
@@ -245,7 +247,7 @@ async def test_missing_or_invalid_session_workspace_has_the_fixed_workspace_diag
 @pytest.mark.parametrize(
     "argv", [None, ("claude", "--project-config-root", "private"), ("claude", "--project-config-root=private")]
 )
-async def test_unsupported_project_override_or_unknown_argv_cannot_bind_a_project(
+async def test_an_unusable_config_root_or_unknown_argv_cannot_bind_a_project(
     source: _Source, argv: tuple[str, ...] | None
 ) -> None:
     process = source.tree.records[source.host.pid]
@@ -260,6 +262,21 @@ async def test_unsupported_project_override_or_unknown_argv_cannot_bind_a_projec
                 await provider.read_context(_META)
         _assert_source_error(failure, WORKSPACE_UNAVAILABLE)
         assert "private" not in str(failure.value)
+
+
+async def test_a_config_root_of_another_repository_keeps_only_global_memory(
+    source: _Source, tmp_path: Path, git_repo_factory: Callable[[Path], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = git_repo_factory(tmp_path / "other")
+    process = source.tree.records[source.host.pid]
+    assert process is not None
+    source.tree.records[source.host.pid] = replace(process, argv=("claude", f"--project-config-root={other}"))
+    provider = ClaudeCodeProvider(source.registry, source.tree)
+    assert (await provider.read_context(_META)).project is None
+    writing = await provider.write_context(_META)
+    assert writing.project is None
+    assert writing.view.current_session == _SESSION
+    assert "only global memory" in capsys.readouterr().err
 
 
 async def test_claude_keeps_startup_host_after_parent_chain_changes(source: _Source) -> None:
@@ -298,7 +315,7 @@ async def test_claude_git_binding_failure_retains_global_and_verifiable_view(
             raise FileNotFoundError("private path")
         raise MemoryOperationError("memory_store_unavailable", "private path")
 
-    monkeypatch.setattr(claude_provider, "bind_project", unavailable)
+    monkeypatch.setattr(registry_module, "bind_project", unavailable)
     provider = ClaudeCodeProvider(source.registry, source.tree)
     assert (await provider.read_context(_META)).project is None
     writing = await provider.write_context(_META)

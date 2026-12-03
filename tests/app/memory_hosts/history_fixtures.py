@@ -31,6 +31,14 @@ def claude_user(item: str, text: object, parent: str | None = None, **fields: ob
     }
 
 
+def claude_queued(
+    item: str, parent: str, prompt: str, *, mode: str = "prompt", origin: str = "human", session: str = SESSION
+) -> JsonObject:
+    """A message sent while the agent works, as Claude Code records it mid-turn."""
+    attachment = {"type": "queued_command", "prompt": prompt, "commandMode": mode, "origin": {"kind": origin}}
+    return {"type": "attachment", "uuid": item, "parentUuid": parent, "sessionId": session, "attachment": attachment}
+
+
 def claude_assistant(item: str, parent: str | None, **fields: object) -> JsonObject:
     return {
         "type": "assistant",

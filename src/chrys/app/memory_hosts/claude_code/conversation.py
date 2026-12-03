@@ -26,14 +26,24 @@ if TYPE_CHECKING:
     from .registry import Registration
 
 MAX_SEGMENT_BYTES = 128 * 1024 * 1024
+# Raw bytes of the chain records kept for walking back across compact boundaries; past it only the last
+# segment is verifiable.
+MAX_CHAIN_BYTES = 128 * 1024 * 1024
 MAX_LINE_BYTES = 16 * 1024 * 1024
 STOP_WINDOW_BYTES = 8 * 1024 * 1024
 STOP_MAX_RECORDS = 10_000
 STOP_BUDGET_SECONDS = 0.100
 # Claude Code dispatches an MCP call before its tool_use record reaches the
 # transcript (measured ~110 ms on 2.1.317), so an absent anchor is waited for.
+# A call that another tool call follows in the same message is recorded only as
+# it returns, so no wait finds it.
 ANCHOR_WAIT_SECONDS = 2.0
 ANCHOR_POLL_SECONDS = 0.02
+CALL_NOT_RECORDED = (
+    "This call is not in Claude Code's transcript. A tool call followed by another in the same message is "
+    "recorded only after it returns: make it again as the last tool call of a message. If it already was, "
+    "submit a new prompt or start a new session before trying again."
+)
 SEGMENT_TOO_LARGE = (
     "Current transcript segment exceeds the 128 MiB memory-verification limit. "
     "Compact or start a new session; read/search remain available."
@@ -67,6 +77,9 @@ class _Segment:
     fingerprints: dict[str, bytes] = field(default_factory=dict)
     anchor_ids: set[str] = field(default_factory=set)
     boundary: JsonObject | None = None
+    # The file's chain records, for walking back across compact boundaries; None when not retained or
+    # past the size limit.
+    history: list[tuple[int, JsonObject]] | None = None
     bad: bool = False
     oversized: bool = False
     size: int = 0
@@ -160,8 +173,17 @@ def _add_node(segment: _Segment, record: JsonObject, position: int, *, retain: b
         segment.occurrences.append(node)
 
 
+def _chain_record(record: JsonObject) -> bool:
+    """Records the history chain reads: those with a uuid, plus uuid-less dialogue, which it rejects as unknown format
+    the way extraction does. Request logs and other uuid-less records never join it."""
+    uuid = record.get("uuid")
+    return (isinstance(uuid, str) and bool(uuid)) or record.get("type") in {"user", "assistant"}
+
+
 def _scan(registration: Registration, tool_use_id: str, *, retain: bool) -> _Segment:
     segment = _Segment()
+    history: list[tuple[int, JsonObject]] | None = [] if retain else None
+    total = 0
     try:
         with secure_open_regular_binary(Path(registration.transcript_path)) as handle:
             size = os.fstat(handle.fileno()).st_size
@@ -170,6 +192,11 @@ def _scan(registration: Registration, tool_use_id: str, *, retain: bool) -> _Seg
                 if record is not None and _boundary(record):
                     segment = _Segment(boundary=record)
                 segment.size += length
+                if history is not None and record is not None and _chain_record(record):
+                    total += length
+                    history = history if total <= MAX_CHAIN_BYTES else None
+                    if history is not None:
+                        history.append((position, record))
                 if retain and segment.size > MAX_SEGMENT_BYTES:
                     segment.oversized = True
                     segment.nodes.clear()
@@ -190,6 +217,7 @@ def _scan(registration: Registration, tool_use_id: str, *, retain: bool) -> _Seg
                         segment.nodes.setdefault(uuid, _Node(record, position))
     except OSError, ValueError:
         raise _source_error() from None
+    segment.history = history
     return segment
 
 
@@ -207,6 +235,8 @@ def _scan_anchor(registration: Registration, tool_use_id: str, *, retain: bool, 
 def _anchor(segment: _Segment, registration: Registration, tool_use_id: str) -> str:
     if segment.oversized:
         raise _source_error(SEGMENT_TOO_LARGE)
+    if tool_use_id and not segment.bad and not segment.anchor_ids:
+        raise _source_error(CALL_NOT_RECORDED)
     if not tool_use_id or segment.bad or len(segment.anchor_ids) != 1:
         raise _source_error()
     uuid = next(iter(segment.anchor_ids))
@@ -392,8 +422,25 @@ def _structured_fragments(text: str) -> list[str] | None:
     return None if _TAG.match("".join(outside).lstrip()) is not None else fragments
 
 
+def _queued_fragments(record: JsonObject) -> tuple[str, ...]:
+    """A message the user typed while the agent was working; Claude Code delivers it mid-turn as an attachment.
+
+    Only the user's own prompts count: another session's message and task notifications arrive the same way.
+    """
+    attachment = _object(record.get("attachment"))
+    if attachment is None or attachment.get("type") != "queued_command" or attachment.get("commandMode") != "prompt":
+        return ()
+    if (_object(attachment.get("origin")) or {}).get("kind") != "human":
+        return ()
+    prompt = attachment.get("prompt")
+    parsed = _structured_fragments(prompt) if isinstance(prompt, str) else None
+    return tuple(fragment for fragment in parsed if fragment) if parsed is not None else ()
+
+
 def user_fragments(record: JsonObject) -> tuple[str, ...]:
-    """Return only independently quotable fragments of a normal human message."""
+    """Return only independently quotable fragments of a human message, typed or queued mid-turn."""
+    if record.get("type") == "attachment" and _main(record):
+        return _queued_fragments(record)
     if record.get("type") != "user" or not _main(record):
         return ()
     if record.get("isMeta") or record.get("isCompactSummary"):
@@ -427,10 +474,16 @@ def user_fragments(record: JsonObject) -> tuple[str, ...]:
 
 
 def _collect_sources(segment: _Segment, anchor: str, session: str) -> tuple[SourceMessage, ...]:
+    from .history import HistoryError, anchored_sources
     from .sources import SourceRecord, collect_sources
 
-    chain = _chain(segment.nodes, anchor)
     cutoff = segment.nodes[anchor].position
+    if segment.history is not None:
+        try:
+            return anchored_sources(segment.history, anchor, session, cutoff)
+        except HistoryError, InvalidChain:
+            pass  # An unprovable chain or malformed dialogue anywhere in the file keeps this segment's sources.
+    chain = _chain(segment.nodes, anchor)
     records = [SourceRecord(node.position, node.record) for node in segment.occurrences]
     selected = {(0, cast(str, node.record["uuid"])) for node in chain}
     return collect_sources(records, selected, session, cutoff=cutoff).messages
@@ -439,7 +492,7 @@ def _collect_sources(segment: _Segment, anchor: str, session: str) -> tuple[Sour
 def build_conversation(
     registration: Registration, tool_use_id: str, *, clock: AnchorClock | None = None
 ) -> ConversationView:
-    """Build original sources strictly before this call in the active segment."""
+    """Build original sources strictly before this call on its chain, across compact boundaries."""
     segment = _scan_anchor(registration, tool_use_id, retain=True, clock=clock)
     anchor = _anchor(segment, registration, tool_use_id)
     try:
@@ -521,7 +574,7 @@ def catalog_visibility(
             if _assistant_text(record) != last_assistant_message:
                 return None
             assistant_seen = True
-        if user_fragments(record):
+        if record.get("type") == "user" and user_fragments(record):
             if not assistant_seen or record.get("promptId") != prompt_id:
                 return None
             ready = True

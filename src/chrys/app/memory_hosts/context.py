@@ -34,8 +34,10 @@ _CLAUDE_READING = (
 # Where Claude Code's own auto-memory is turned off, this sentence is the only
 # place the model learns where a remembered item goes.
 CLAUDE_INSTRUCTIONS = (
-    _CLAUDE_READING + " When the user asks you to remember something or states a lasting preference or "
-    "decision, save it with memory_save, quoting their exact words."
+    _CLAUDE_READING + " When the user asks you to remember something, or states a preference, requirement or "
+    "decision that should still guide work after the current change is finished, save it with memory_save, "
+    "quoting their exact words. Make each memory_save, memory_forget or memory_withdraw the last tool call of "
+    "its message; an earlier one cannot be verified."
 )
 CLAUDE_READ_ONLY_INSTRUCTIONS = (
     _CLAUDE_READING + " This Claude Code connection is configured read-only. Saving and deleting are "

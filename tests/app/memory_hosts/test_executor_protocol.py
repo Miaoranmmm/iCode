@@ -189,24 +189,10 @@ async def test_reasoning_only_output_limit_stops_before_visible_validation(
     assert result.termination == "output_limited" and result.failure_count == 0 and result.call_count == 0
 
 
-@pytest.mark.parametrize(
-    "material_profile,requests,stop_reason,tail_seen",
-    [
-        (USER_V2, 2, "tool_error_stop", True),
-        (FULL_V3, 2, "tool_error_stop", True),
-        (FULL_V4, 2, "tool_error_stop", True),
-    ],
-    ids=["user-v2", "full-v3", "full-v4"],
-)
-async def test_prior_failure_and_turn_tail_cannot_be_clean_limit(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    material_profile: MaterialProfile,
-    requests: int,
-    stop_reason: str,
-    tail_seen: bool,
-) -> None:
-    wire = ScriptedWire([response(call("memory_save", {})), response(call("memory_search", {"query": ""}))])
+async def _limited_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, script: list[object], material_profile: MaterialProfile
+) -> tuple[object, ScriptedWire]:
+    wire = ScriptedWire(script)
     monkeypatch.setattr(module, "create_client", ClientFactory(wire))
     result = await ICodeExecutor(
         prepared(),
@@ -216,10 +202,47 @@ async def test_prior_failure_and_turn_tail_cannot_be_clean_limit(
         max_turns=2,
         material_profile=material_profile,
     ).run(batch())
+    return result, wire
+
+
+@pytest.mark.parametrize("material_profile", [USER_V2, FULL_V3], ids=["user-v2", "full-v3"])
+@pytest.mark.parametrize("limit", ["turn", "output"])
+async def test_an_earlier_hard_failure_never_ends_at_a_clean_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, material_profile: MaterialProfile, limit: str
+) -> None:
+    # These profiles record an invalid argument as a hard failure, never as a rejection.
+    later = (
+        response(status="incomplete", reason="max_output_tokens", text="partial")
+        if limit == "output"
+        else response(call("memory_search", {"query": ""}))
+    )
+    result, wire = await _limited_run(
+        monkeypatch, tmp_path, [response(call("memory_save", {})), later], material_profile
+    )
     assert result.termination == "failed"
-    assert (result.failure_count, result.rejection_count) == ((0, 1) if material_profile is FULL_V4 else (1, 0))
-    assert result.stop_reason == stop_reason
-    assert len(wire.requests) == requests and result.tail_seen is tail_seen
+    assert result.stop_reason == ("tool_error_stop" if limit == "turn" else "tool_failure")
+    assert (result.failure_count, result.rejection_count) == (1, 0)
+    assert len(wire.requests) == 2
+
+
+async def test_an_answered_rejection_ends_at_a_clean_turn_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = [response(call("memory_save", {})), response(call("memory_search", {"query": ""}))]
+    result, wire = await _limited_run(monkeypatch, tmp_path, script, FULL_V4)
+    assert (result.termination, result.stop_reason) == ("turn_limited", "max_turns")
+    assert (result.failure_count, result.rejection_count) == (0, 1)
+    assert len(wire.requests) == 2 and result.tail_seen is True
+
+
+async def test_turn_tail_with_a_rejection_in_the_latest_turn_stays_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = [response(call("memory_search", {"query": ""})), response(call("memory_save", {}))]
+    result, wire = await _limited_run(monkeypatch, tmp_path, script, FULL_V4)
+    assert (result.termination, result.stop_reason) == ("failed", "unanswered_rejection")
+    assert (result.failure_count, result.rejection_count) == (0, 1)
+    assert len(wire.requests) == 2 and result.tail_seen is True
 
 
 @pytest.mark.parametrize(

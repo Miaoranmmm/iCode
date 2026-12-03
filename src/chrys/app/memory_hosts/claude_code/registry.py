@@ -21,8 +21,9 @@ from chrys.foundation.platform.files import (
     secure_open_owner_verified_binary,
     secure_unlink_owner_verified,
 )
+from chrys.service.memory.project import bind_project
 from chrys.service.memory.render import WITHDRAWN_CATALOG
-from chrys.service.memory.storage.store import MemoryOperationError
+from chrys.service.memory.storage.store import MemoryOperationError, MemoryScope
 
 WORKSPACE_UNAVAILABLE = (
     "Claude Code's session workspace is unavailable. Submit a new prompt after restoring the workspace; "
@@ -113,24 +114,63 @@ def verify_host(tree: ProcessTree, key: HostKey) -> bool:
     return process is not None and process.started_us == key.started_us and _is_claude(process.exe)
 
 
-def project_source_supported(tree: ProcessTree, key: HostKey) -> bool:
-    """Reject unverified argv and the unsupported project-config-root override."""
+def config_roots(tree: ProcessTree, key: HostKey) -> tuple[str, ...] | None:
+    """The verified host's --project-config-root values, or None when the host, its argv or a value fails.
+
+    No values at all is the usual session; an empty, relative or missing value rejects the session.
+    """
     process = tree.inspect(key.pid)
     if process is None or process.started_us != key.started_us or not _is_claude(process.exe):
-        return False
-    return process.argv is not None and not any(
-        arg == "--project-config-root" or arg.startswith("--project-config-root=") for arg in process.argv
-    )
+        return None
+    if process.argv is None:
+        return None
+    roots: list[str] = []
+    for index, arg in enumerate(process.argv):
+        if arg == "--project-config-root":
+            if index + 1 >= len(process.argv):
+                return None
+            roots.append(process.argv[index + 1])
+        elif arg.startswith("--project-config-root="):
+            roots.append(arg.removeprefix("--project-config-root="))
+    if any(not os.path.isabs(root) or not os.path.isdir(root) for root in roots):
+        return None
+    return tuple(roots)
 
 
 def project_directory(tree: ProcessTree, key: HostKey, environ: Mapping[str, str]) -> str | None:
     """Use only a presently valid CLAUDE_PROJECT_DIR from this hook invocation."""
-    if not project_source_supported(tree, key):
-        return None
     directory = environ.get("CLAUDE_PROJECT_DIR")
     if not directory or not os.path.isabs(directory) or not os.path.isdir(directory):
         return None
+    if config_roots(tree, key) is None:
+        return None
     return directory
+
+
+@dataclass(frozen=True, slots=True)
+class SessionProject:
+    scope: MemoryScope
+    # Where Claude Code reads the session's project instructions; a worktree session's
+    # CLAUDE.local.md lives only in the main checkout, its config root.
+    instructions_dir: str
+
+
+def bind_session_project(tree: ProcessTree, key: HostKey, project_dir: str) -> SessionProject:
+    """``bind_project(project_dir)``, refusing a config root that belongs to another project.
+
+    Claude Code starts a worktree session with the repository's main checkout as its config root;
+    both bind to one project. Raises like ``bind_project``, so callers fall back to global memory.
+    Blocks on Git subprocesses.
+    """
+    roots = config_roots(tree, key)
+    if roots is None:
+        raise MemoryOperationError("memory_store_unavailable", "Claude Code's project source is unavailable.")
+    scope = bind_project(project_dir)
+    if any(bind_project(root).project_id != scope.project_id for root in dict.fromkeys(roots)):
+        raise MemoryOperationError(
+            "memory_store_unavailable", "Claude Code's project config root belongs to another project."
+        )
+    return SessionProject(scope, roots[-1] if roots else project_dir)
 
 
 @dataclass(frozen=True, slots=True)

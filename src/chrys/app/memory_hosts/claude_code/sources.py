@@ -209,8 +209,7 @@ def collect_sources(
         and message_id
     }
     nodes = [node for node in records if cutoff is None or node.position < cutoff]
-    graph = OccurrenceGraph(nodes)
-    parent = parent_of or graph.parent
+    parent = parent_of or OccurrenceGraph(nodes).parent
     calls = _calls(nodes, selected, response_ids)
     answered: set[tuple[int, int]] = set()
     sources: dict[tuple[str, SourceKind, int], SourceMessage] = {}
@@ -285,7 +284,13 @@ def human_resets(records: Sequence[SourceRecord], selected: set[SourceKey]) -> t
     for node in records:
         record = node.record
         origin = _object(record.get("origin")) or {}
-        if node.key not in selected or not _main(record) or record.get("type") != "user":
+        if node.key not in selected or not _main(record):
+            continue
+        if record.get("type") == "attachment":
+            if user_fragments(record):
+                positions.setdefault(node.key[1], node.position)
+            continue
+        if record.get("type") != "user":
             continue
         if record.get("isMeta") or record.get("isCompactSummary"):
             continue

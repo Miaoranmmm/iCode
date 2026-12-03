@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from chrys.app.memory_hosts.claude_code import hook
+from chrys.app.memory_hosts.claude_code import registry as registry_module
 from chrys.app.memory_hosts.claude_code.registry import DeliveryState, HostKey, ProcessInfo, Registry
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.memory.operations import MemoryReader
@@ -214,7 +216,7 @@ def test_ups_empty_after_previous_catalog_withdraws_once(harness: Harness) -> No
     assert harness.registry.read_delivery(KEY, "full-session-id") == DeliveryState("full-session-id", None, True)
 
 
-@pytest.mark.parametrize("bad_project", ["missing", "relative", "deleted", "override", "argv-unreadable"])
+@pytest.mark.parametrize("bad_project", ["missing", "relative", "deleted", "config-root-relative", "argv-unreadable"])
 def test_invalid_project_registers_none_and_skips_catalog(harness: Harness, bad_project: str) -> None:
     harness.seed()
     harness.invoke("UserPromptSubmit")
@@ -224,7 +226,7 @@ def test_invalid_project_registers_none_and_skips_catalog(harness: Harness, bad_
         harness.environ["CLAUDE_PROJECT_DIR"] = "relative"
     elif bad_project == "deleted":
         harness.environ["CLAUDE_PROJECT_DIR"] += "/does-not-exist"
-    elif bad_project == "override":
+    elif bad_project == "config-root-relative":
         harness.tree.argv = ("claude", "--project-config-root=other")
     else:
         harness.tree.argv = None
@@ -240,10 +242,23 @@ def test_missing_git_falls_back_to_global_for_catalog(harness: Harness, monkeypa
     def fail_bind(cwd: str) -> None:
         raise FileNotFoundError("must not appear")
 
-    monkeypatch.setattr(hook, "bind_project", fail_bind)
+    monkeypatch.setattr(registry_module, "bind_project", fail_bind)
     assert harness.invoke("UserPromptSubmit") == text + "\n"
     assert "only global" in harness.diagnostic.getvalue()
     assert "must not appear" not in harness.diagnostic.getvalue()
+
+
+def test_config_root_of_another_repository_falls_back_to_global_for_catalog(
+    harness: Harness, tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    text = harness.seed()
+    project, other = git_repo_factory(tmp_path / "project"), git_repo_factory(tmp_path / "other")
+    harness.environ["CLAUDE_PROJECT_DIR"] = str(project)
+    harness.tree.argv = ("claude", f"--project-config-root={other}")
+    assert harness.invoke("UserPromptSubmit") == text + "\n"
+    registration = harness.registry.read_registration(KEY)
+    assert registration is not None and registration.project_dir == str(project)
+    assert "only global" in harness.diagnostic.getvalue()
 
 
 def test_store_failure_cannot_withdraw_or_clear_flag(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,7 +280,7 @@ def test_hook_reads_project_rule_list_and_skips_archived_global_rule(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = MemoryScope("project", "0123456789abcdef")
-    monkeypatch.setattr(hook, "bind_project", lambda cwd: project)
+    monkeypatch.setattr(registry_module, "bind_project", lambda cwd: project)
     saved = asyncio.run(
         harness.store.create(
             GLOBAL_SCOPE,

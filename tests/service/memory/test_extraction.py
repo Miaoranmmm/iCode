@@ -241,8 +241,8 @@ def test_own_observations_classify_outcomes(
 
 @pytest.mark.parametrize(
     "termination,expected",
-    [("completed", "success"), ("turn_limited", "failure"), ("output_limited", "failure")],
+    [("completed", "success"), ("turn_limited", "incomplete_limits"), ("output_limited", "incomplete_limits")],
 )
-def test_rejections_only_allow_success_after_normal_completion(termination: str, expected: str) -> None:
+def test_answered_rejections_keep_the_executor_termination(termination: str, expected: str) -> None:
     result = ExtractionResult(termination, 1, 0, 0, 0, None, UsageSummary(), rejection_count=1)  # type: ignore[arg-type]
     assert classify_result(result) == expected

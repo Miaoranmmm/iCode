@@ -352,20 +352,26 @@ async def test_unusable_tool_sources_allow_continuation_with_profile_specific_ba
 
 
 @pytest.mark.parametrize("limit", ["output", "turn"])
-@pytest.mark.parametrize("rejected", [False, True])
-async def test_only_limits_without_any_tool_failure_revoke_the_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, rejected: bool
+@pytest.mark.parametrize("rejection", ["none", "latest", "answered"])
+async def test_limits_revoke_the_attempt_unless_the_latest_turn_holds_a_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, rejection: str
 ) -> None:
     configured = await trial(tmp_path)
-    first = call("memory_read", {"ref": "0123456789ab"}) if rejected else call("memory_search", {"query": ""})
-    script = [response(first)]
+    rejected = call("memory_read", {"ref": "0123456789ab"})
+    searched = call("memory_search", {"query": ""})
+    script = {"none": [response(searched)], "latest": [response(rejected)]}.get(
+        rejection, [response(rejected), response(searched)]
+    )
     if limit == "output":
         script.append(response(status="incomplete", reason="max_output_tokens", text="partial"))
-    report, record, wire = await run_trial(configured, monkeypatch, script, max_turns=1 if limit == "turn" else 24)
-    assert report.status == ("failed" if rejected else "incomplete_limits")
-    assert record.updated is None and record.attempts == int(rejected)
-    assert report.batches[0]["rejection_count"] == int(rejected)
-    assert len(wire.requests) == (1 if limit == "turn" else 2)
+    report, record, wire = await run_trial(
+        configured, monkeypatch, script, max_turns=24 if limit == "output" else len(script)
+    )
+    failed = rejection == "latest"
+    assert report.status == ("failed" if failed else "incomplete_limits")
+    assert record.updated is None and record.attempts == int(failed)
+    assert report.batches[0]["rejection_count"] == int(rejection != "none")
+    assert len(wire.requests) == len(script)
 
 
 @pytest.mark.parametrize("case", ["storage", "lock", "unknown", "unmarked", "version", "corrupt", "guard", "partial"])

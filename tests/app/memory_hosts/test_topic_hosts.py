@@ -14,6 +14,7 @@ import pytest
 from mcp.types import ListToolsRequest
 
 from chrys.app.memory_hosts.claude_code import hook, in_use
+from chrys.app.memory_hosts.claude_code import registry as registry_module
 from chrys.app.memory_hosts.claude_code.registry import DeliveryState, Registry
 from chrys.app.memory_hosts.mcp_server import MemoryTools, create_server
 from chrys.service.memory.operations import MemoryReader
@@ -147,7 +148,7 @@ async def test_compact_recalls_reads_without_rechecking_sources_and_stop_checks_
     _transcript(transcript, _assistant(_call(first.ref), _call(second.ref)))
     registry = Registry(store.root)
     output, diagnostic = io.StringIO(), io.StringIO()
-    monkeypatch.setattr(hook, "bind_project", lambda directory: PROJECT)
+    monkeypatch.setattr(registry_module, "bind_project", lambda directory: PROJECT)
 
     async def forbidden_read(self: MemoryReader, ref: str) -> None:
         raise AssertionError("Compact recall must not verify external memory sources.")

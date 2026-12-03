@@ -9,13 +9,14 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from chrys.app.memory_hosts.extraction_review import load_review_snapshot
 from chrys.app.memory_hosts.extraction_tasks import OperationNotAdmitted, OperationOwner
 from chrys.app.memory_hosts.schemas import (
+    EXTRACTION_SAVE_DESCRIPTION,
     CatalogRequest,
     FeedbackRequest,
     MergeRequest,
@@ -327,7 +328,10 @@ def extraction_tool_schemas(
                 schema["dependentRequired"]["context_quote"] = ["context_session"]
         elif definition.name == "memory_withdraw":
             schema["required"].append("session")
-        result.append({"name": definition.name, "description": definition.description, "parameters": schema})
+        description = definition.description
+        if definition.name == "memory_save" and profile.tool_schema != "intent":
+            description = EXTRACTION_SAVE_DESCRIPTION
+        result.append({"name": definition.name, "description": description, "parameters": schema})
     return tuple(result)
 
 
@@ -495,7 +499,7 @@ class ExtractionGuard(ChatMiddleware):
         self,
         owner: OperationOwner,
         max_turns: int,
-        wire: Wire,
+        wire: Wire | None,
         *,
         tool_names: Sequence[str] | None = None,
         allow_input_rejections: bool = False,
@@ -532,6 +536,21 @@ class ExtractionGuard(ChatMiddleware):
             self.termination, self.stop_reason = "cancelled", "cancelled"
             raise ExtractionStopped("cancelled")
 
+    def _limit_blocker(self, observed: CallObservations) -> Literal["hard", "unanswered_rejection"] | None:
+        """Why a turn or output limit cannot end the batch cleanly, or None when it can.
+
+        Hard failures (failed or unsettled calls) always block. A rejection blocks only while it is in
+        the latest admitted response: a later response that completed answered it, and a response cut
+        off by the output limit is no answer. Admitted means guarded once per logical call, which holds
+        because extraction runs pass no wire retry policy.
+        """
+        if observed.has_hard_failures:
+            return "hard"
+        latest = {identity for identity, _content in self.current_calls.values()}
+        if any(record.outcome == "rejection" and record.identity in latest for record in observed.records.values()):
+            return "unanswered_rejection"
+        return None
+
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
         nested = context.kwargs.get("client_kwargs")
         tail = isinstance(nested, Mapping) and nested.get(EXHAUSTION_TAIL_KWARG) is True
@@ -545,9 +564,11 @@ class ExtractionGuard(ChatMiddleware):
             self.stop_reason = "tool_error_stop" if tail else "tool_failure"
             raise ExtractionStopped("failed")
         if tail:
-            if observed.has_tool_failures:
+            if blocker := self._limit_blocker(observed):
                 self.termination = "failed"
-                self.stop_reason = "tool_error_stop"
+                # Below the turn limit this tail is the kernel's consecutive-error stop, not a limit.
+                limited = blocker == "unanswered_rejection" and self.requests >= self.max_turns
+                self.stop_reason = blocker if limited else "tool_error_stop"
             elif self.requests >= self.max_turns:
                 self.termination, self.stop_reason = "turn_limited", "max_turns"
             else:
@@ -583,8 +604,8 @@ class ExtractionGuard(ChatMiddleware):
             if not isinstance(content.call_id, str) or not content.call_id:
                 self._reject("invalid_call_id")
         if turn.limited:
-            if observed.has_tool_failures:
-                self.termination, self.stop_reason = "failed", "tool_failure"
+            if blocker := self._limit_blocker(observed):
+                self.termination, self.stop_reason = "failed", "tool_failure" if blocker == "hard" else blocker
             else:
                 self.termination, self.stop_reason = "output_limited", "max_output_tokens"
             raise ExtractionStopped(self.termination)
@@ -599,46 +620,30 @@ class ExtractionGuard(ChatMiddleware):
             self.termination, self.stop_reason = "completed", None
 
 
-class ICodeExecutor:
-    """Create one owned client and a fresh fixed-view Agent for each batch."""
+@dataclass(repr=False, eq=False)
+class BatchExecutor[T]:
+    """Tools and material bound to the lifetime of one extraction batch."""
 
-    def __init__(
-        self,
-        profile: PreparedProfile,
-        store: MemoryStore,
-        change_log: ChangeLog,
-        run_id: str,
-        *,
-        references: tuple[tuple[str, str], ...] = (),
-        material_profile: MaterialProfile = DEFAULT_MATERIAL_PROFILE,
-        max_turns: int = 24,
-        timeout_seconds: float = 600,
-        tuning: MemoryTuning = V0,
-    ) -> None:
-        if not isinstance(profile, PreparedProfile):
-            raise MemoryOperationError(
-                "memory_invalid_input", "Extraction requires a PreparedProfile from prepare_profile."
-            )
-        if max_turns <= 0 or timeout_seconds <= 0:
+    profile: T
+    store: MemoryStore
+    change_log: ChangeLog
+    run_id: str
+    _: KW_ONLY
+    references: tuple[tuple[str, str], ...] = ()
+    material_profile: MaterialProfile = DEFAULT_MATERIAL_PROFILE
+    max_turns: int = 24
+    timeout_seconds: float = 600
+    tuning: MemoryTuning = V0
+    usage: UsageLog | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.max_turns <= 0 or self.timeout_seconds <= 0:
             raise MemoryOperationError("memory_invalid_input", "Extraction limits must be positive.")
-        self.profile = profile.profile
-        self.wire = profile.wire
-        self.store, self.change_log, self.run_id = store, change_log, run_id
-        self.usage: UsageLog | None = usage_for(store)
-        self.references = references
-        self.material_profile = material_profile
-        self.max_turns, self.timeout_seconds = max_turns, timeout_seconds
-        self.tuning = tuning
+        self.usage = usage_for(self.store)
 
-    async def run(self, batch: ExtractionBatch) -> ExtractionResult:
-        owner = OperationOwner()
-        guard = ExtractionGuard(
-            owner,
-            self.max_turns,
-            self.wire,
-            tool_names=self.material_profile.tool_names,
-            allow_input_rejections=self.material_profile.allow_input_rejections,
-        )
+    def batch_tools(
+        self, batch: ExtractionBatch, owner: OperationOwner, guard: ExtractionGuard
+    ) -> tuple[list[FunctionTool], Callable[[], Awaitable[str]]]:
         reader = MemoryReader(
             self.store,
             batch.project,
@@ -688,16 +693,7 @@ class ICodeExecutor:
                 read_entries=review.read_entries if review is not None else "",
             )
 
-        return await run_agent(
-            self.profile,
-            owner,
-            guard,
-            tools,
-            prepare_prompt,
-            instructions=self.material_profile.instructions,
-            max_turns=self.max_turns,
-            timeout_seconds=self.timeout_seconds,
-        )
+        return tools, prepare_prompt
 
     async def _note_conflict(self, request: NoteConflictRequest, project: MemoryScope | None) -> str:
         for ref in (request.ref_a, request.ref_b):
@@ -903,6 +899,61 @@ class ICodeExecutor:
         ]
 
 
+class ICodeExecutor(BatchExecutor[ModelProfile]):
+    """Run an extraction batch with the native model client."""
+
+    def __init__(
+        self,
+        profile: PreparedProfile,
+        store: MemoryStore,
+        change_log: ChangeLog,
+        run_id: str,
+        *,
+        references: tuple[tuple[str, str], ...] = (),
+        material_profile: MaterialProfile = DEFAULT_MATERIAL_PROFILE,
+        max_turns: int = 24,
+        timeout_seconds: float = 600,
+        tuning: MemoryTuning = V0,
+    ) -> None:
+        if not isinstance(profile, PreparedProfile):
+            raise MemoryOperationError(
+                "memory_invalid_input", "Extraction requires a PreparedProfile from prepare_profile."
+            )
+        self.wire = profile.wire
+        super().__init__(
+            profile.profile,
+            store,
+            change_log,
+            run_id,
+            references=references,
+            material_profile=material_profile,
+            max_turns=max_turns,
+            timeout_seconds=timeout_seconds,
+            tuning=tuning,
+        )
+
+    async def run(self, batch: ExtractionBatch) -> ExtractionResult:
+        owner = OperationOwner()
+        guard = ExtractionGuard(
+            owner,
+            self.max_turns,
+            self.wire,
+            tool_names=self.material_profile.tool_names,
+            allow_input_rejections=self.material_profile.allow_input_rejections,
+        )
+        tools, prepare_prompt = self.batch_tools(batch, owner, guard)
+        return await run_agent(
+            self.profile,
+            owner,
+            guard,
+            tools,
+            prepare_prompt,
+            instructions=self.material_profile.instructions,
+            max_turns=self.max_turns,
+            timeout_seconds=self.timeout_seconds,
+        )
+
+
 async def run_agent(
     profile: ModelProfile,
     owner: OperationOwner,
@@ -1002,9 +1053,31 @@ class CallObservations:
     def has_hard_failures(self) -> bool:
         return bool(self.unsettled) or any(record.outcome == "failure" for record in self.records.values())
 
-    @property
-    def has_tool_failures(self) -> bool:
-        return self.has_hard_failures or any(record.outcome == "rejection" for record in self.records.values())
+
+def settled_tool_call(
+    guard: ExtractionGuard, identity: int, name: str, answered: Content, record: CallRecord | None
+) -> CallRecord | None:
+    """Reconcile a host receipt with the kernel result, including validation before the tool ran."""
+    metadata = answered.additional_properties
+    carried = metadata.get(TOOL_RESULT_METADATA_KEY)
+    failure = carried if isinstance(carried, Mapping) else metadata
+    if answered.exception is None and tool_result_metadata_failure_state(failure) is not True:
+        return record
+    if record is None:
+        kind = failure.get(TOOL_ERROR_KIND_METADATA_KEY)
+        outcome = "rejection" if guard.allow_input_rejections and kind == _KERNEL_INPUT_REJECTION else "failure"
+        return CallRecord(identity, name, outcome, kind if isinstance(kind, str) else "kernel_tool_error")
+    # A cancellation fill cannot overwrite a native operation that has already settled.
+    if metadata.get(TOOL_INTERRUPTED_METADATA_KEY) or record.outcome == "failure":
+        return record
+    if (
+        answered.exception is None
+        and record.outcome == "rejection"
+        and failure.get(_OUTCOME_KEY) == "rejection"
+        and failure.get(_RECORD_KEY) == identity
+    ):
+        return record
+    return CallRecord(identity, name, "failure", "kernel_result_failure", record.saved, record.conflict)
 
 
 def _observe_calls(guard: ExtractionGuard, messages: Sequence[Message]) -> CallObservations:
@@ -1029,50 +1102,11 @@ def _observe_calls(guard: ExtractionGuard, messages: Sequence[Message]) -> CallO
                         unsettled.add(identity)
                     continue
                 answered = messages[result.message_index].contents[result.content_index]
-                metadata = answered.additional_properties
-                carried = metadata.get(TOOL_RESULT_METADATA_KEY)
-                failure_metadata = carried if isinstance(carried, Mapping) else metadata
-                if identity in records:
-                    # A cancellation fill cannot overwrite a full native save
-                    # operation that has already settled in its owned Task.
-                    if (
-                        not metadata.get(TOOL_INTERRUPTED_METADATA_KEY)
-                        and (
-                            answered.exception is not None
-                            or tool_result_metadata_failure_state(failure_metadata) is True
-                        )
-                        and records[identity].outcome != "failure"
-                    ):
-                        # Only this call's own rejection result keeps the rejection; any
-                        # other failed result for it fails closed as a hard failure.
-                        if (
-                            answered.exception is None
-                            and records[identity].outcome == "rejection"
-                            and failure_metadata.get(_OUTCOME_KEY) == "rejection"
-                            and failure_metadata.get(_RECORD_KEY) == identity
-                        ):
-                            continue
-                        records[identity] = CallRecord(
-                            identity,
-                            content.name or "",
-                            "failure",
-                            "kernel_result_failure",
-                            records[identity].saved,
-                            records[identity].conflict,
-                        )
-                    continue
-                if answered.exception is not None or tool_result_metadata_failure_state(failure_metadata) is True:
-                    kind = failure_metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
-                    # The kernel refused these arguments before the tool ran, so
-                    # nothing changed: the same input rejection as a native one.
-                    outcome = (
-                        "rejection" if guard.allow_input_rejections and kind == _KERNEL_INPUT_REJECTION else "failure"
-                    )
-                    records[identity] = CallRecord(
-                        identity, content.name or "", outcome, kind if isinstance(kind, str) else "kernel_tool_error"
-                    )
-                else:
+                record = settled_tool_call(guard, identity, content.name or "", answered, records.get(identity))
+                if record is None:
                     unsettled.add(identity)
+                else:
+                    records[identity] = record
     for identity, _content in guard.accepted:
         if identity not in seen and identity not in records:
             unsettled.add(identity)

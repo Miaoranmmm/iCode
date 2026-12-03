@@ -231,8 +231,9 @@ def classify_result(result: ExtractionResult) -> Literal["success", "incomplete_
         return "failure"
     if result.termination == "cancelled" or result.cancel_requested:
         return "cancelled"
+    # The executor already failed a limited batch whose latest turn still had an unanswered rejection.
     if result.termination in ("turn_limited", "output_limited"):
-        return "failure" if result.rejection_count else "incomplete_limits"
+        return "incomplete_limits"
     if result.termination == "completed" and result.call_count > 0:
         return "success"
     return "failure"

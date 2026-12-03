@@ -12,6 +12,7 @@ import logging
 import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any, NoReturn, Protocol
 from uuid import uuid4
 
 from chrys.app.memory_hosts.claude_code.auto_extract import RUN_LOCK_TIMEOUT_SECONDS
+from chrys.app.memory_hosts.executor_codex import CodexProfile, run_codex
 from chrys.app.memory_hosts.executor_icode import (
     CallRecord,
     ExtractionGuard,
@@ -58,6 +60,7 @@ from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
     secure_open_owner_only_binary,
 )
+from chrys.foundation.platform.signals import hangup_as_interrupt
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY, TOOL_RESULT_METADATA_KEY
 from chrys.foundation.util.once_close import finish_close
@@ -1222,6 +1225,33 @@ class NativeReviewExecutor:
         )
 
 
+class CodexReviewExecutor:
+    def __init__(self, profile: CodexProfile) -> None:
+        self.profile = profile
+
+    async def run(
+        self, prompt: str, reader: MemoryReader, writer: ReviewWriter, policy: ReviewPolicy
+    ) -> ExtractionResult:
+        owner = OperationOwner()
+        names = [name for name in policy.tool_names if name.startswith("memory_") and name != "memory_attach_file"]
+        guard = ExtractionGuard(owner, policy.max_turns, None, tool_names=names, allow_input_rejections=True)
+        tools = [tool for tool in review_tools(reader, writer, owner, guard) if tool.name in names]
+
+        async def prepare() -> str:
+            return prompt
+
+        return await run_codex(
+            self.profile,
+            guard,
+            tools,
+            prepare,
+            instructions=policy.instructions
+            + "\nThis review has no project file access. Leave findings that require file verification pending.",
+            timeout_seconds=policy.timeout_seconds,
+            allow_zero_calls=True,
+        )
+
+
 def failure_fingerprint(snapshot: dict[str, str], written_versions: dict[str, str]) -> dict[str, str]:
     return {ref: version for ref, version in snapshot.items() if written_versions.get(ref) != version}
 
@@ -1275,7 +1305,7 @@ def prune_reports(directory: Path, days: int, now: float) -> None:
 async def run_review(
     project_dir: Path,
     memory_root: Path,
-    profile: ModelProfile,
+    profile: ModelProfile | CodexProfile,
     *,
     executor: ReviewExecutor | None = None,
     policy: ReviewPolicy = REVIEW_POLICY,
@@ -1288,7 +1318,7 @@ async def run_review(
 async def _run_review(
     project_dir: Path,
     root: Path,
-    profile: ModelProfile,
+    profile: ModelProfile | CodexProfile,
     executor: ReviewExecutor | None,
     policy: ReviewPolicy,
     automatic: bool,
@@ -1438,7 +1468,14 @@ async def _run_review(
             refresh_pending()
             await checkpoint()
             return report
-        prepared = prepare_profile(profile, policy.max_output_tokens)
+        if isinstance(profile, CodexProfile):
+            codex = CodexProfile(policy.max_output_tokens, profile.model_id)
+            context_tokens = codex.max_context_tokens
+            runner = executor or CodexReviewExecutor(codex)
+        else:
+            prepared = prepare_profile(profile, policy.max_output_tokens)
+            context_tokens = prepared.profile.max_context_tokens
+            runner = executor or NativeReviewExecutor(prepared)
         tokenizer = MixedLanguageTokenizer()
         project_root = Path(project.root) if project.root is not None else None
         if project_root is not None:
@@ -1460,7 +1497,7 @@ async def _run_review(
             + "\n"
             + window.text
         )
-        budget = (prepared.profile.max_context_tokens or 0) - policy.max_output_tokens - _GATE_RESERVE_TOKENS
+        budget = (context_tokens or 0) - policy.max_output_tokens - _GATE_RESERVE_TOKENS
         if tokenizer.count_tokens(prompt + "\n" + policy.instructions) > budget:
             report.status = "catalog_too_large"
             report.counts = {"failure_count": 1}
@@ -1497,7 +1534,6 @@ async def _run_review(
             check_external_basis=writer.project_root is not None,
         )
         await publish()
-        runner = executor or NativeReviewExecutor(prepared)
         try:
             result = await runner.run(prompt, reader, writer, policy)
             report.counts = asdict(result)
@@ -1571,21 +1607,24 @@ def main(argv: list[str] | None = None) -> int:
         settings = runtime.loaded.settings
         if settings.raw_http_capture:
             raise ValueError("Disable raw model HTTP capture before review.")
-        registry = ModelProfileRegistry()
-        registry.load_all()
         selector = args.model_profile or settings.model_profile
-        profile = resolve_selectable_profile(registry, selector) if selector else None
+        profile = CodexProfile.from_selector(selector)
+        if profile is None:
+            registry = ModelProfileRegistry()
+            registry.load_all()
+            profile = resolve_selectable_profile(registry, selector) if selector else None
         if profile is None:
             raise ValueError("Choose a complete model profile.")
-        report = asyncio.run(
-            run_review(
-                args.project,
-                args.memory_dir or get_platform().config_dir / "memory",
-                profile,
-                automatic=args.automatic,
-                instruction_files=claude_instruction_files(args.project, Path.home()),
+        with hangup_as_interrupt() if isinstance(profile, CodexProfile) else nullcontext():
+            report = asyncio.run(
+                run_review(
+                    args.project,
+                    args.memory_dir or get_platform().config_dir / "memory",
+                    profile,
+                    automatic=args.automatic,
+                    instruction_files=claude_instruction_files(args.project, Path.home()),
+                )
             )
-        )
         sys.stdout.write(json.dumps(asdict(report)) + "\n")
         # A paused review still fails: it stopped retrying after repeated failures, and the notice must stay up.
         # already_running is not: another review of this project is doing the work.

@@ -11,12 +11,15 @@ import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
 from chrys.app.memory_hosts.context import EMPTY_CATALOG
+from chrys.app.memory_hosts.executor_codex import CodexExecutor, CodexProfile
 from chrys.app.memory_hosts.executor_icode import ICodeExecutor, extraction_tool_schemas, prepare_profile
 from chrys.app.memory_hosts.extraction_freeze import FreezeInputs, freeze_regression_set, validate_destination
 from chrys.app.memory_hosts.extraction_replay import (
@@ -30,6 +33,7 @@ from chrys.app.memory_hosts.extraction_review import ReviewLists, ReviewSnapshot
 from chrys.app.memory_hosts.extraction_tasks import OperationNotAdmitted, OperationOwner
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.platform import get_platform
+from chrys.foundation.platform.signals import hangup_as_interrupt
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.startup import bootstrap_runtime
@@ -262,7 +266,7 @@ def _model_input(
 
 
 def _budget(
-    profile: ModelProfile,
+    profile: ModelProfile | CodexProfile,
     project: MemoryScope,
     catalog: str,
     references: tuple[tuple[str, str], ...],
@@ -303,7 +307,7 @@ def _select(
 
 async def run_extraction(
     options: ExtractionOptions,
-    profile: ModelProfile,
+    profile: ModelProfile | CodexProfile,
     *,
     readers: Mapping[str, HistoryReader] | None = None,
     executor: ExtractionExecutor | None = None,
@@ -370,14 +374,24 @@ async def run_extraction(
             options.batch_timeout_seconds if options.batch_timeout_seconds is not None else tuning.batch_timeout_seconds
         )
         phase = "preflight"
-        prepared_profile = prepare_profile(profile, max_output)
-        effective_profile = prepared_profile.profile
+        if isinstance(profile, CodexProfile):
+            effective_profile = CodexProfile(max_output, profile.model_id)
+            wire = effective_profile.wire
+            make_executor = partial(CodexExecutor, effective_profile)
+            report.request_accounting_note = (
+                "One request per Codex CLI round. CLI transport retries are not observable."
+            )
+        else:
+            prepared_profile = prepare_profile(profile, max_output)
+            effective_profile = prepared_profile.profile
+            wire = prepared_profile.wire
+            make_executor = partial(ICodeExecutor, prepared_profile)
         report.profile = {
             "id": effective_profile.id,
             "name": effective_profile.name,
             "provider": effective_profile.provider,
             "api_style": effective_profile.api_style,
-            "wire": prepared_profile.wire,
+            "wire": wire,
             "model_id": effective_profile.model_id,
             "max_turns": max_turns,
             "max_output_tokens": effective_profile.max_output_tokens,
@@ -574,8 +588,7 @@ async def run_extraction(
             if not acquired:
                 report.status = "already_running"
                 return report
-        runner = executor or ICodeExecutor(
-            prepared_profile,
+        runner = executor or make_executor(
             store,
             FileChangeLog(options.memory_dir),
             report.run_id,
@@ -956,10 +969,12 @@ def _execute(args: argparse.Namespace, settings: Settings) -> int:
     try:
         if settings.raw_http_capture:
             raise ExtractionError("raw_http_capture_enabled", "Disable raw model HTTP capture before extraction.")
-        registry = ModelProfileRegistry()
-        registry.load_all()
         selector = args.model_profile if args.model_profile is not None else settings.model_profile
-        profile = resolve_selectable_profile(registry, selector) if selector else None
+        profile = CodexProfile.from_selector(selector)
+        if profile is None:
+            registry = ModelProfileRegistry()
+            registry.load_all()
+            profile = resolve_selectable_profile(registry, selector) if selector else None
         if profile is None:
             raise ExtractionError("model_profile_unavailable", "Choose a complete profile by id or a unique name.")
         options = ExtractionOptions(
@@ -978,7 +993,8 @@ def _execute(args: argparse.Namespace, settings: Settings) -> int:
             args.tuning,
             args.batch_cap,
         )
-        report = asyncio.run(run_extraction(options, profile))
+        with hangup_as_interrupt() if isinstance(profile, CodexProfile) else nullcontext():
+            report = asyncio.run(run_extraction(options, profile))
         sys.stdout.write(json.dumps(asdict(report), ensure_ascii=True) + "\n")
         return report.exit_code
     except (ExtractionError, MemoryOperationError) as error:

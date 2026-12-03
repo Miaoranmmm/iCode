@@ -126,8 +126,9 @@ async def test_mcp_catalog_and_instructions_use_the_selected_tuning(tmp_path: Pa
     assert (
         selected.instructions
         == "The hook supplies the memory catalog. Call memory_catalog if you need a fresh listing. When the user "
-        "asks you to remember something or states a lasting preference or decision, save it with memory_save, "
-        "quoting their exact words."
+        "asks you to remember something, or states a preference, requirement or decision that should still guide "
+        "work after the current change is finished, save it with memory_save, quoting their exact words. Make each memory_save, memory_forget or memory_withdraw the last tool call of "
+        "its message; an earlier one cannot be verified."
     )
     result = await mcp_server.MemoryTools(store, "read-write", context, tuning=candidate).call(
         "memory_catalog", {}, None

@@ -694,6 +694,20 @@ def _tool_trajectory_timing(
     return timing
 
 
+async def invoke_standalone_function(function_call: Content, tool: FunctionTool) -> Content:
+    """Invoke a host-selected tool with the kernel's model-facing validation and result contract."""
+    return await _invoke_function_call(
+        function_call,
+        tool_map={tool.name: tool},
+        custom_args={},
+        invocation_session=None,
+        pipeline=FunctionMiddlewarePipeline(),
+        live_tools=None,
+        result_commit=None,
+        result_carrier_item_id=new_analytics_id(),
+    )
+
+
 async def _invoke_function_call(
     function_call: Content,
     *,

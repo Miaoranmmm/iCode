@@ -327,8 +327,9 @@ def test_schemas_are_closed_and_instructions_match_claude_modes(store: FileMemor
         == CLAUDE_INSTRUCTIONS
         == (
             "The hook supplies the memory catalog. Call memory_catalog if you need a fresh listing, and memory_read "
-            "before relying on an entry. When the user asks you to remember something or states a lasting preference "
-            "or decision, save it with memory_save, quoting their exact words."
+            "before relying on an entry. When the user asks you to remember something, or states a preference, "
+            "requirement or decision that should still guide work after the current change is finished, save it "
+            "with memory_save, quoting their exact words. Make each memory_save, memory_forget or memory_withdraw the last tool call of its message; an earlier one cannot be verified."
         )
     )
     assert create_server(store, "read-only", Context()).instructions == CLAUDE_READ_ONLY_INSTRUCTIONS
@@ -339,7 +340,7 @@ def test_schemas_are_closed_and_instructions_match_claude_modes(store: FileMemor
     [
         (
             "memory_save",
-            'Save what later conversations will need, so the user does not repeat it and you do not rediscover it. Two cases: the user stated a lasting preference, requirement or decision (type "intent", quote their words verbatim); you established a reusable engineering finding or failure cause from tool results (type "engineering", cite the evidence). Save when the user asks you to remember something. Do not save task progress, to-dos, one-off instructions, what the loaded reference files already say, or facts cheap to read from the code. Never turn a user requirement into an engineering entry or your own analysis into an intent entry. To change an entry, pass its ref and version.',
+            'Save what later conversations will need, so the user does not repeat it and you do not rediscover it. Two cases: the user stated a preference, requirement or decision that should still guide work after the current change is finished (type "intent", quote their words verbatim); you established a reusable engineering finding or failure cause from tool results (type "engineering", cite the evidence). Save when the user asks you to remember something. Do not save task progress, to-dos, one-off instructions, choices that only settle the current change (one setting, one review finding, one PR; record those in its plan or PR description), what the loaded reference files already say, or facts cheap to read from the code. Never turn a user requirement into an engineering entry or your own analysis into an intent entry. To change an entry, pass its ref and version.',
         ),
         (
             "memory_read",

@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -20,6 +21,7 @@ import pytest
 
 from chrys.app.memory_hosts import extract, runtime_files
 from chrys.app.memory_hosts.claude_code import auto_extract, hook
+from chrys.app.memory_hosts.claude_code import registry as registry_module
 from chrys.foundation.util.lock import FileLock
 from chrys.service.memory.tuning import V0
 from tests.app.memory_hosts.test_extract import PROFILE, Reader
@@ -226,7 +228,7 @@ def test_missing_or_failed_project_binding_never_starts(
     def fail(directory: str) -> None:
         raise OSError("Private binding details")
 
-    monkeypatch.setattr(hook, "bind_project", fail)
+    monkeypatch.setattr(registry_module, "bind_project", fail)
     invoke(harness)
     assert launcher.calls == []
     assert not (harness.registry.root / "auto-extract").exists()
@@ -838,3 +840,25 @@ def test_failure_notice_lists_each_failure_on_its_own_line(tmp_path: Path) -> No
     assert lines[0].startswith("Memory Claude Code extraction failed with exit code 1 at ")
     assert lines[1].endswith(f"Log: {tmp_path / 'b.log'}")
     assert auto_extract.failure_notice(()) is None
+
+
+def test_a_worktree_session_registers_its_worktree_and_runs_jobs_in_the_config_root(
+    harness: Harness, launcher: Launcher, tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    """A worktree session loads the main checkout's CLAUDE.local.md, so its jobs read instructions there."""
+    main = git_repo_factory(tmp_path / "main")
+    worktree = tmp_path / "worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "--detach", str(worktree)],
+        cwd=main,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+    )
+    harness.environ["CLAUDE_PROJECT_DIR"] = str(worktree)
+    harness.tree.argv = ("claude", "--project-config-root", str(main))
+    invoke(harness)
+    registration = harness.registry.read_registration(KEY)
+    assert registration is not None and registration.project_dir == str(worktree)
+    extraction = [call for call in launcher.calls if "chrys.app.memory_hosts.extract" in call]
+    assert [call[call.index("-C") + 1] for call in extraction] == [str(main)]

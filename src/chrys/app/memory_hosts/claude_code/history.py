@@ -1,10 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Ended Claude Desktop history, bound by its first self-produced user cwd."""
+"""Claude Desktop history chains: ended-history extraction, bound by its first self-produced user cwd, and live
+quote verification across compact boundaries."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -26,6 +28,7 @@ from chrys.service.memory.extraction import (
 )
 from chrys.service.memory.project import bind_project
 from chrys.service.memory.storage.store import MemoryOperationError, MemoryScope
+from chrys.service.memory.verification import SourceMessage
 
 from .chain import InvalidChain, walk_parent_chain
 from .conversation import _boundary, _main, _message, user_fragments
@@ -52,14 +55,14 @@ class _HistoryNode:
 class _HistoryChain:
     """Bridge compact boundaries through proven occurrences, or stop at unavailable head history."""
 
-    def __init__(self, snapshot: HistorySnapshot) -> None:
+    def __init__(self, records: Sequence[tuple[int, JsonObject]]) -> None:
         self.nodes: dict[_Occurrence, _HistoryNode] = {}
         self.boundaries: dict[int, _HistoryNode] = {}
         self.records: list[SourceRecord] = []
         self.diagnostics: list[ScanDiagnostic] = []
         segment = 0
         contents: dict[str, object] = {}
-        for position, record in snapshot.records:
+        for position, record in records:
             if _boundary(record):
                 segment += 1
             uuid = record.get("uuid")
@@ -229,6 +232,42 @@ class _HistoryChain:
         return tuple(annotations)
 
 
+def anchored_sources(
+    records: Sequence[tuple[int, JsonObject]], anchor: str, session: str, cutoff: int
+) -> tuple[SourceMessage, ...]:
+    """Sources strictly before *anchor* on its chain, bridging compact boundaries the way extraction does.
+
+    *anchor* is in the last compact segment. Raises ``HistoryError`` when the chain cannot be proven; a tool
+    result whose pairing would cross an unproven boundary is left unpaired.
+    """
+    chain = _HistoryChain(records)
+    walked = chain.walk(_Occurrence(chain.last_segment, anchor))
+    selected = {(node.key.segment, node.key.uuid) for node in walked}
+    parent_of = _bridged_parent(chain, selected)
+    return collect_sources(chain.records, selected, session, parent_of=parent_of, cutoff=cutoff).messages
+
+
+def _bridged_parent(
+    chain: _HistoryChain, selected: set[tuple[int, str]]
+) -> Callable[[SourceRecord], SourceRecord | None]:
+    """A record's parent, crossing a selected compact boundary to the occurrence it bridges to."""
+    graph = OccurrenceGraph(chain.records)
+
+    def parent_of(node: SourceRecord) -> SourceRecord | None:
+        if not _boundary(node.record):
+            return graph.parent(node)
+        occurrence = _Occurrence(node.segment, node.key[1])
+        if (node.segment, node.key[1]) not in selected:
+            raise InvalidChain("An unselected compact boundary is not a proven bridge.")
+        try:
+            target = chain.parent(chain.nodes[occurrence])
+            return None if target is None else graph.by_position[chain.nodes[target].position]
+        except KeyError, HistoryError:
+            raise InvalidChain("Missing proven compact source bridge.") from None
+
+    return parent_of
+
+
 def _human_marker(record: JsonObject) -> bool:
     return (object_value(record.get("origin")) or {}).get("kind") == "human" or record.get("turnOrigin") == "human"
 
@@ -262,25 +301,17 @@ def decode_claude_history(
             ScanDiagnostic(kind, key, details=tuple(("entrypoint", str(entry)) for entry in sorted(entries))),
         )
     try:
-        chain = _HistoryChain(snapshot)
+        chain = _HistoryChain(snapshot.records)
         selected = chain.select(snapshot)
         annotations = chain.annotations(selected)
         selected_keys = {(node.key.segment, node.key.uuid) for node in selected}
-        graph = OccurrenceGraph(chain.records)
-
-        def parent_of(node: SourceRecord) -> SourceRecord | None:
-            if not _boundary(node.record):
-                return graph.parent(node)
-            occurrence = _Occurrence(node.segment, node.key[1])
-            if (node.segment, node.key[1]) not in selected_keys:
-                raise InvalidChain("An unselected compact boundary is not a proven bridge.")
-            try:
-                target = chain.parent(chain.nodes[occurrence])
-                return None if target is None else graph.by_position[chain.nodes[target].position]
-            except KeyError, HistoryError:
-                raise InvalidChain("Missing proven compact source bridge.") from None
-
-        collection = collect_sources(chain.records, selected_keys, session, parent_of=parent_of, error_attributes=True)
+        collection = collect_sources(
+            chain.records,
+            selected_keys,
+            session,
+            parent_of=_bridged_parent(chain, selected_keys),
+            error_attributes=True,
+        )
         messages = collection.messages
         failures = tool_failure_signals(collection.results, human_resets(chain.records, selected_keys))
         annotations = tuple(sorted((*annotations, *failures), key=lambda item: (item.position, item.part)))

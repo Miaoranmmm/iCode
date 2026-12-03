@@ -50,6 +50,19 @@ SEARCH_DESCRIPTION = (
 )
 SAVE_DESCRIPTION = (
     "Save what later conversations will need, so the user does not repeat it and you do not rediscover it. "
+    "Two cases: the user stated a preference, requirement or decision that should still guide work after the "
+    'current change is finished (type "intent", quote their words verbatim); you established a reusable '
+    'engineering finding or failure cause from tool results (type "engineering", cite the evidence). '
+    "Save when the user asks you to remember something. Do not save task progress, to-dos, one-off instructions, "
+    "choices that only settle the current change (one setting, one review finding, one PR; record those in its "
+    "plan or PR description), what the loaded reference files already say, or facts cheap to read from the "
+    "code. Never turn a user requirement into an engineering entry or your own analysis into an intent entry. "
+    "To change an entry, pass its ref and version."
+)
+# Extraction keeps the wording its frozen request versions were recorded with; its own prompt
+# states what to save.
+EXTRACTION_SAVE_DESCRIPTION = (
+    "Save what later conversations will need, so the user does not repeat it and you do not rediscover it. "
     'Two cases: the user stated a lasting preference, requirement or decision (type "intent", quote their words verbatim); '
     'you established a reusable engineering finding or failure cause from tool results (type "engineering", cite the evidence). '
     "Save when the user asks you to remember something. Do not save task progress, to-dos, one-off instructions, "

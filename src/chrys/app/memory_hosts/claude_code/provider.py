@@ -19,12 +19,12 @@ from chrys.app.memory_hosts.claude_code.registry import (
     Registration,
     Registry,
     SystemProcessTree,
+    bind_session_project,
+    config_roots,
     find_host,
-    project_source_supported,
     verify_host,
 )
 from chrys.app.memory_hosts.context import ReadContext, WriteContext
-from chrys.service.memory.project import bind_project
 from chrys.service.memory.storage.store import MemoryOperationError
 
 if TYPE_CHECKING:
@@ -66,11 +66,11 @@ class ClaudeCodeProvider:
             directory is None
             or not os.path.isabs(directory)
             or not os.path.isdir(directory)
-            or not project_source_supported(self.tree, host)
+            or config_roots(self.tree, host) is None
         ):
             raise MemoryOperationError("memory_store_unavailable", WORKSPACE_UNAVAILABLE)
         try:
-            return bind_project(directory)
+            return bind_session_project(self.tree, host, directory).scope
         except MemoryOperationError, OSError:
             sys.stderr.write("Memory: project binding is unavailable; only global memory is available.\n")
             return None

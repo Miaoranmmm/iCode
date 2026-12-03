@@ -191,6 +191,19 @@
         ["awaitable", "await monitor", "unresolved"]
       ]
     },
+    "chrys.foundation.platform.stdio_cleanup": {
+      "close_stdio_tree": [
+        ["thread_pool", "await asyncio.to_thread(_detached_children, process.pid)", "unresolved"],
+        ["timeout", "async with asyncio.timeout(5)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(_kill_remaining, process, detached)", "unresolved"],
+        ["sleep", "await asyncio.sleep(0.02)", "unresolved"],
+        ["async_context", "async with asyncio.TaskGroup()", "unresolved"],
+        ["subprocess", "process.wait()", "unresolved"]
+      ],
+      "discard_stream": [
+        ["awaitable", "await stream.read(64 * 1024)", "unresolved"]
+      ]
+    },
     "chrys.foundation.retry": {
       "StreamRetryLoop.run": [
         ["awaitable", "await attempt_fn()", "unresolved"],
@@ -284,6 +297,9 @@
       "_record_unexecuted_tool_operation": [
         ["awaitable", "await context.sink.emit(started)", "unresolved"],
         ["awaitable", "await context.sink.emit(finished)", "unresolved"]
+      ],
+      "invoke_standalone_function": [
+        ["wrapper", "await _invoke_function_call(function_call, tool_map={tool.name: tool}, custom_args={}, invocation_session=None, pipeline=FunctionMiddlewarePipeline(), live_tools=None, result_commit=None, result_carrier_item_id=new_analytics_id())", "unresolved", "chrys.kernel._tool_execution._invoke_function_call"]
       ]
     },
     "chrys.kernel._types": {

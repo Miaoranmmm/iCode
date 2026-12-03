@@ -24,6 +24,7 @@ from tests.app.memory_hosts.history_fixtures import (
     SESSION,
     FixedHolder,
     claude_assistant,
+    claude_queued,
     claude_user,
     compact,
     write_jsonl,
@@ -251,6 +252,25 @@ def test_new_compact_mid_file_bridges_to_preserved_tail(tmp_path: Path) -> None:
     ]
     assert "head_boundary" not in kinds(notes)
     assert "earlier_history_unavailable" not in kinds(notes)
+
+
+def test_messages_sent_mid_turn_are_extracted_as_the_users_words(tmp_path: Path) -> None:
+    source, _ = decode(
+        tmp_path,
+        [
+            claude_user("root", "First rule"),
+            claude_assistant("call", "root"),
+            claude_queued("mine", "call", "Stack a new commit"),
+            claude_queued("peer", "mine", "Another session's note", origin="peer"),
+            claude_queued("task", "peer", "Task finished", mode="task-notification", origin="task-notification"),
+            claude_assistant("done", "task"),
+        ],
+    )
+    assert source is not None
+    assert [(message.item, message.fragments) for message in source.messages if message.kind == "user"] == [
+        ("root", ("First rule",)),
+        ("mine", ("Stack a new commit",)),
+    ]
 
 
 def test_new_compact_head_uses_forward_preserved_tail(tmp_path: Path) -> None:

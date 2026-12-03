@@ -54,11 +54,14 @@ def test_read_write_schema_offers_both_types_four_evidence_kinds_and_context() -
     assert "whether the files it was based on have changed since it was saved" in tools["memory_read"].description
     assert tools["memory_save"].description == (
         "Save what later conversations will need, so the user does not repeat it and you do not rediscover it. "
-        'Two cases: the user stated a lasting preference, requirement or decision (type "intent", quote their words verbatim); '
-        'you established a reusable engineering finding or failure cause from tool results (type "engineering", cite the evidence). '
+        "Two cases: the user stated a preference, requirement or decision that should still guide work after the "
+        'current change is finished (type "intent", quote their words verbatim); you established a reusable '
+        'engineering finding or failure cause from tool results (type "engineering", cite the evidence). '
         "Save when the user asks you to remember something. Do not save task progress, to-dos, one-off instructions, "
-        "what the loaded reference files already say, or facts cheap to read from the code. Never turn a user requirement "
-        "into an engineering entry or your own analysis into an intent entry. To change an entry, pass its ref and version."
+        "choices that only settle the current change (one setting, one review finding, one PR; record those in its "
+        "plan or PR description), what the loaded reference files already say, or facts cheap to read from the "
+        "code. Never turn a user requirement into an engineering entry or your own analysis into an intent entry. "
+        "To change an entry, pass its ref and version."
     )
 
 

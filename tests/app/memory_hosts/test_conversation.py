@@ -16,6 +16,7 @@ from chrys.app.memory_hosts.claude_code.conversation import build_conversation, 
 from chrys.app.memory_hosts.claude_code.registry import Registration
 from chrys.service.memory.storage.store import MemoryOperationError, Quote
 from chrys.service.memory.verification import QuoteClaim, SourceVerificationError, verify_quotes
+from tests.app.memory_hosts.history_fixtures import claude_queued
 from tests.support.secure_files import plant_owner_only_bytes
 
 if TYPE_CHECKING:
@@ -346,9 +347,10 @@ def test_call_record_written_after_dispatch_is_waited_for(tmp_path: Path) -> Non
 def test_call_record_never_written_fails_after_the_wait(tmp_path: Path) -> None:
     registration = transcript(tmp_path, [user("u", "Original words")])
     clock = AnchorClock()
-    with pytest.raises(MemoryOperationError):
+    with pytest.raises(MemoryOperationError) as error:
         validate_anchor(registration, "call-current", clock=clock)
     assert (clock.sleeps, clock.now) == (4, 1.0)
+    assert error.value.message == conversation.CALL_NOT_RECORDED
 
 
 @pytest.mark.usefixtures("anchor_wait")
@@ -904,3 +906,102 @@ def test_bash_policy_switch_keeps_only_actual_input_and_never_output(monkeypatch
     assert user_fragments(
         user("u", '<pasted_content id="p"><bash-stdout>literal user paste</bash-stdout></pasted_content id="p">')
     ) == ("<bash-stdout>literal user paste</bash-stdout>",)
+
+
+def queued(uuid: str, parent: str, prompt: str, *, mode: str = "prompt", origin: str = "human") -> JsonObject:
+    return claude_queued(uuid, parent, prompt, mode=mode, origin=origin, session=SESSION)
+
+
+def test_a_message_sent_mid_turn_is_the_users_words(tmp_path: Path) -> None:
+    registration = transcript(
+        tmp_path,
+        [
+            user("u", "Start"),
+            queued("mine", "u", "Stack a new commit"),
+            queued("peer", "mine", "Another session's note", origin="peer"),
+            queued("task", "peer", "Task finished", mode="task-notification", origin="task-notification"),
+            assistant("a", "task"),
+        ],
+    )
+    view = build_conversation(registration, "call-current")
+    assert [(message.item, message.fragments) for message in view.messages] == [
+        ("u", ("Start",)),
+        ("mine", ("Stack a new commit",)),
+    ]
+    assert verify_quotes([QuoteClaim("q", "c", "Stack a new commit")], view)
+
+
+def test_a_message_sent_mid_turn_does_not_hide_the_turns_prompt_from_stop(tmp_path: Path) -> None:
+    records = [
+        attachment("catalog", None, ["Catalog"]),
+        user("u", "Please work", "catalog", promptId="prompt-current"),
+        queued("mine", "u", "Also check the tests"),
+        answer("a", "mine"),
+    ]
+    assert visibility(tmp_path, records) is True
+
+
+@pytest.mark.parametrize("bridge", ["logicalParentUuid", "tailUuid"])
+def test_words_before_a_bridged_compact_boundary_stay_verifiable(tmp_path: Path, bridge: str) -> None:
+    compact = boundary()
+    if bridge == "logicalParentUuid":
+        compact["logicalParentUuid"] = "old-call"
+    else:
+        cast_metadata = compact["compactMetadata"]
+        assert isinstance(cast_metadata, dict)
+        cast_metadata["preservedSegment"] = {"tailUuid": "old-call"}
+    registration = transcript(
+        tmp_path,
+        [
+            user("before", "Old words"),
+            assistant("old-call", "before", "old"),
+            compact,
+            user("summary", "Summary words", "boundary", isCompactSummary=True, turnOrigin="human"),
+            user("u", "New words", "summary"),
+            assistant("a", "u"),
+        ],
+    )
+    view = build_conversation(registration, "call-current")
+    assert [message.item for message in view.messages if message.kind == "user"] == ["before", "u"]
+    assert verify_quotes([QuoteClaim("q", "c", "Old words", session=SESSION)], view)
+
+
+def test_words_before_two_compact_boundaries_stay_verifiable(tmp_path: Path) -> None:
+    first = {**boundary("b1", ["call-1"]), "logicalParentUuid": "call-1"}
+    second = {**boundary("b2", ["call-2"]), "logicalParentUuid": "call-2"}
+    registration = transcript(
+        tmp_path,
+        [
+            user("u1", "First words"),
+            assistant("call-1", "u1", "one"),
+            first,
+            user("u2", "Second words", "b1"),
+            assistant("call-2", "u2", "two"),
+            second,
+            user("u3", "Third words", "b2"),
+            assistant("a", "u3"),
+        ],
+    )
+    view = build_conversation(registration, "call-current")
+    assert [message.item for message in view.messages if message.kind == "user"] == ["u1", "u2", "u3"]
+
+
+def test_request_logs_do_not_count_toward_the_history_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compact = {**boundary(), "logicalParentUuid": "old-call"}
+    records = [user("before", "Old words"), assistant("old-call", "before", "old"), compact]
+    records += [user("u", "New words", "boundary"), assistant("a", "u")]
+    log = {"type": "api-request-blob", "body": "x" * 4096}
+    registration = transcript(tmp_path, [log, *records, log])
+    payload = Path(registration.transcript_path).read_bytes()
+    monkeypatch.setattr(conversation, "MAX_CHAIN_BYTES", len(payload) - 4096)
+    view = build_conversation(registration, "call-current")
+    assert [message.item for message in view.messages if message.kind == "user"] == ["before", "u"]
+
+
+def test_a_history_past_the_limit_keeps_only_the_last_segment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compact = {**boundary(), "logicalParentUuid": "old-call"}
+    records = [user("before", "Old words"), assistant("old-call", "before", "old"), compact]
+    registration = transcript(tmp_path, [*records, user("u", "New words", "boundary"), assistant("a", "u")])
+    monkeypatch.setattr(conversation, "MAX_CHAIN_BYTES", len(Path(registration.transcript_path).read_bytes()) // 2)
+    view = build_conversation(registration, "call-current")
+    assert [message.item for message in view.messages if message.kind == "user"] == ["u"]

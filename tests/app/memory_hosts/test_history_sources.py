@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from chrys.service.memory.extraction import SourceAnnotation
-from tests.app.memory_hosts.history_fixtures import SESSION, claude_assistant, claude_user, compact
+from tests.app.memory_hosts.history_fixtures import SESSION, claude_assistant, claude_queued, claude_user, compact
 from tests.app.memory_hosts.test_claude_history import decode as decode_claude
 from tests.app.memory_hosts.test_codex_history import decode as decode_codex
 from tests.app.memory_hosts.test_codex_history import message, meta
@@ -137,8 +137,8 @@ def test_claude_failure_signal_tracks_each_tool_and_exact_result_parts(tmp_path:
     ]
 
 
-@pytest.mark.parametrize("reset", [False, True])
-def test_claude_error_text_does_not_count_and_real_user_resets_streak(tmp_path: Path, reset: bool) -> None:
+@pytest.mark.parametrize("reset", [None, "typed", "queued"])
+def test_claude_error_text_does_not_count_and_real_user_resets_streak(tmp_path: Path, reset: str | None) -> None:
     records = [
         claude_user("u", "Inspect."),
         ccall("a", "u", "M1", tool("a")),
@@ -147,8 +147,12 @@ def test_claude_error_text_does_not_count_and_real_user_resets_streak(tmp_path: 
         cresult("rb", "b", "b", "Second failure.", is_error=True),
     ]
     parent = "rb"
-    if reset:
+    if reset == "typed":
         records.append(claude_user("new-user", "A new human request.", parent))
+        parent = "new-user"
+    elif reset == "queued":
+        # Words sent mid-turn are the user's input too: the later success may come from them.
+        records.append(claude_queued("new-user", parent, "Try the other flag."))
         parent = "new-user"
     records.extend(
         [

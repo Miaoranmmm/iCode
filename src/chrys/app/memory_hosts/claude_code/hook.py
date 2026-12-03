@@ -25,13 +25,13 @@ from chrys.app.memory_hosts.claude_code.registry import (
     Registration,
     Registry,
     SystemProcessTree,
+    bind_session_project,
     find_host,
     project_directory,
 )
 from chrys.foundation.platform import get_platform
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.memory.operations import MemoryReader
-from chrys.service.memory.project import bind_project
 from chrys.service.memory.render import WITHDRAWN_CATALOG, render_in_use, render_workspace_catalog
 from chrys.service.memory.rules import rules_for
 from chrys.service.memory.storage.file_store import FileMemoryStore
@@ -116,9 +116,10 @@ async def handle_hook(
         print(WORKSPACE_UNAVAILABLE, file=diagnostic)
         return
     try:
-        project = await asyncio.to_thread(bind_project, project_dir)
+        session_project = await asyncio.to_thread(bind_session_project, tree, key, project_dir)
+        project = session_project.scope
     except MemoryOperationError, OSError:
-        project = None
+        session_project = project = None
         print("Memory project binding is unavailable; only global memories are available.", file=diagnostic)
     usage = usage_for(store)
     latest_used = (await usage.read()).latest_used if usage is not None else None
@@ -160,7 +161,7 @@ async def handle_hook(
         DeliveryState(session_id, text, ever_nonempty, delivered_text=delivered, notice=notice),
     )
     await asyncio.to_thread(registry.clear_redeliver, key, session_id)
-    if event == "UserPromptSubmit" and project is not None and auto_extract_profile is not None:
+    if event == "UserPromptSubmit" and session_project is not None and auto_extract_profile is not None:
         try:
             from chrys.app.memory_hosts.claude_code.auto_extract import maybe_start
 
@@ -168,9 +169,9 @@ async def handle_hook(
                 maybe_start,
                 registry.root,
                 Path(transcript_path).parent,
-                Path(project_dir),
+                Path(session_project.instructions_dir),
                 auto_extract_profile,
-                str(project.project_id),
+                str(session_project.scope.project_id),
             )
         except Exception:
             diagnostic.write("Memory auto-extraction could not start.\n")

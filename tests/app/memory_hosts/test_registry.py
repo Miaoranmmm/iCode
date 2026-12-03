@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
@@ -20,11 +22,13 @@ from chrys.app.memory_hosts.claude_code.registry import (
     ProcessInfo,
     Registration,
     Registry,
+    bind_session_project,
+    config_roots,
     find_host,
     project_directory,
-    project_source_supported,
     verify_host,
 )
+from chrys.service.memory.project import bind_project
 from chrys.service.memory.storage.store import MemoryOperationError
 from tests.support.secure_files import plant_owner_only_bytes
 
@@ -90,14 +94,57 @@ def test_frozen_host_validation_does_not_walk_to_outer_host() -> None:
     assert tree.inspected == [20]
 
 
-@pytest.mark.parametrize(
-    "argv", [None, ("claude", "--project-config-root", "private"), ("claude", "--project-config-root=private")]
-)
-def test_unsupported_project_source_is_not_replaced_by_environment(
-    tmp_path: Path, argv: tuple[str, ...] | None
+def _worktree(main: Path, path: Path) -> Path:
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "--detach", str(path)],
+        cwd=main,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def test_a_worktree_session_binds_the_main_checkout_project_and_reads_its_instructions(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
 ) -> None:
-    tree = Tree({20: process(20, 0, "claude", argv=argv)})
-    assert project_source_supported(tree, HostKey(20, 17)) is False
+    """Claude Code starts a worktree session with the main checkout as its config root."""
+    main = git_repo_factory(tmp_path / "main")
+    worktree = _worktree(main, tmp_path / "worktree")
+    for argv in (("claude", "--project-config-root", str(main)), ("claude", f"--project-config-root={main}")):
+        tree = Tree({20: process(20, 0, "claude", argv=argv)})
+        assert project_directory(tree, HostKey(20, 17), {"CLAUDE_PROJECT_DIR": str(worktree)}) == str(worktree)
+        bound = bind_session_project(tree, HostKey(20, 17), str(worktree))
+        assert bound.scope == bind_project(str(main))
+        assert bound.instructions_dir == str(main)
+
+
+def test_a_session_without_config_root_reads_instructions_in_its_project(tmp_path: Path) -> None:
+    tree = Tree({20: process(20, 0, "claude", argv=("claude",))})
+    assert bind_session_project(tree, HostKey(20, 17), str(tmp_path)).instructions_dir == str(tmp_path)
+
+
+def test_a_config_root_of_another_repository_cannot_bind_the_project(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    worktree = _worktree(git_repo_factory(tmp_path / "main"), tmp_path / "worktree")
+    other = git_repo_factory(tmp_path / "other")
+    tree = Tree({20: process(20, 0, "claude", argv=("claude", "--project-config-root", str(other)))})
+    assert project_directory(tree, HostKey(20, 17), {"CLAUDE_PROJECT_DIR": str(worktree)}) == str(worktree)
+    with pytest.raises(MemoryOperationError, match="another project"):
+        bind_session_project(tree, HostKey(20, 17), str(worktree))
+
+
+@pytest.mark.parametrize("root", ["relative", "missing", "no-value", "unreadable-argv"])
+def test_an_unusable_config_root_is_not_replaced_by_environment(tmp_path: Path, root: str) -> None:
+    values: dict[str, tuple[str, ...] | None] = {
+        "relative": ("claude", "--project-config-root", "project"),
+        "missing": ("claude", f"--project-config-root={tmp_path / 'missing'}"),
+        "no-value": ("claude", "--project-config-root"),
+        "unreadable-argv": None,
+    }
+    tree = Tree({20: process(20, 0, "claude", argv=values[root])})
+    assert config_roots(tree, HostKey(20, 17)) is None
     assert project_directory(tree, HostKey(20, 17), {"CLAUDE_PROJECT_DIR": str(tmp_path)}) is None
 
 
