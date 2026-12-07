@@ -127,10 +127,11 @@ class AntigravityHistoryReader:
         except HistoryError as error:
             return None, ScanDiagnostic(error.kind, session=key, details=error.details)
         messages, read_refs = extract_session_messages(snapshot.records, conversation_id)
-        if not any(message.kind == "user" for message in messages):
+        dialogue = tuple(message for message in messages if message.kind != "tool_result")
+        if not any(message.kind == "user" for message in dialogue):
             return None, ScanDiagnostic("no_user_messages", session=key)
         self._paths[key] = path
-        return SourceSession(key, project, snapshot.revision, messages, read_refs=read_refs), None
+        return SourceSession(key, project, snapshot.revision, dialogue, read_refs=read_refs), None
 
     def _scan_sync(self, project: MemoryScope) -> ScanResult:
         entries = _read_index(self._index_file(), project.project_id)

@@ -171,16 +171,23 @@ def _settle_exception(report: RunReport, summary: dict[str, object] | None, phas
         summary["failed_phase"] = phase
 
 
-def _references(project_dir: Path) -> tuple[tuple[str, str], ...]:
+def _references(project_dir: Path, *, antigravity_only: bool = False) -> tuple[tuple[str, str], ...]:
     from chrys.app.memory_hosts.review import _read_instruction_text
 
     refs: list[tuple[str, str]] = []
     candidates: tuple[tuple[str, Path], ...] = (
-        ("~/.gemini/GEMINI.md", Path.home() / ".gemini" / "GEMINI.md"),
-        ("GEMINI.md", project_dir / "GEMINI.md"),
-        ("AGENTS.md", project_dir / "AGENTS.md"),
-        ("CLAUDE.md", project_dir / "CLAUDE.md"),
-        ("CLAUDE.local.md", project_dir / "CLAUDE.local.md"),
+        (
+            ("~/.gemini/GEMINI.md", Path.home() / ".gemini" / "GEMINI.md"),
+            ("GEMINI.md", project_dir / "GEMINI.md"),
+        )
+        if antigravity_only
+        else (
+            ("~/.gemini/GEMINI.md", Path.home() / ".gemini" / "GEMINI.md"),
+            ("GEMINI.md", project_dir / "GEMINI.md"),
+            ("AGENTS.md", project_dir / "AGENTS.md"),
+            ("CLAUDE.md", project_dir / "CLAUDE.md"),
+            ("CLAUDE.local.md", project_dir / "CLAUDE.local.md"),
+        )
     )
     for label, path in candidates:
         if not path.is_file():
@@ -382,6 +389,19 @@ async def run_extraction(
             # A replay covers its whole frozen set; one source per batch bounds every plan of it.
             tuning = replace(tuning, batch_cap=len(manifest.sources))
         strict = manifest is not None and options.tuning is None
+        antigravity_only = (
+            options.antigravity_source is not None
+            and options.claude_source is None
+            and options.codex_source is None
+            and manifest is None
+        )
+        if antigravity_only:
+            tuning = replace(
+                tuning,
+                material_budget=min(tuning.material_budget, 12_000),
+                max_turns=min(tuning.max_turns, 16),
+                batch_timeout_seconds=min(tuning.batch_timeout_seconds, 600.0),
+            )
         options = replace(
             options,
             max_turns=tuning.max_turns if options.max_turns is None else options.max_turns,
@@ -468,7 +488,9 @@ async def run_extraction(
             references = await owner.run(asyncio.to_thread(manifest.read_references))
         else:
             phase = "references"
-            references = await owner.run(asyncio.to_thread(_references, options.project_dir))
+            references = await owner.run(
+                asyncio.to_thread(_references, options.project_dir, antigravity_only=antigravity_only)
+            )
         _check_cancelled(owner)
         material_profile = tuned_material_profile(material_profile, tuning)
         report.profile.update(

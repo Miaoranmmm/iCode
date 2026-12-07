@@ -47,6 +47,7 @@ from chrys.kernel import (
     FunctionTool,
     LoopRecorder,
     Message,
+    StallExhaustedAction,
     ToolLoopLayer,
 )
 from chrys.kernel.client import OUTPUT_CAP_OPTION_ALIASES
@@ -59,6 +60,7 @@ from chrys.kernel.exchanges import (
     iter_exchanges,
     pair_results,
 )
+from chrys.orchestration.invoker.attempts import WireRecipe
 from chrys.service.agent_middleware.response_validation import ResponseValidationMiddleware
 from chrys.service.llm.clients import create_client
 from chrys.service.memory.change_log import MemoryChange
@@ -966,6 +968,41 @@ class ICodeExecutor(BatchExecutor[ModelProfile]):
         )
 
 
+def _build_wire_retry_policy(owner: OperationOwner) -> object:
+    async def _sleep(seconds: int) -> bool:
+        await asyncio.sleep(seconds)
+        return not owner.cancel_requested
+
+    async def _on_retry(
+        _message: str,
+        attempt: int,
+        max_attempts: int,
+        delay_seconds: int,
+        exc: BaseException,
+    ) -> None:
+        logger.warning(
+            "Memory executor transient retry %d/%d in %ds: error=%s",
+            attempt,
+            max_attempts,
+            delay_seconds,
+            type(exc).__name__,
+        )
+
+    return WireRecipe(
+        max_retries=3,
+        stall_timeout_seconds=120.0,
+        stall_max_retries=2,
+        stall_exhausted_action=StallExhaustedAction.RAISE,
+        backoff_schedule=(3, 7, 15),
+        interrupted=lambda: owner.cancel_requested,
+        interruptible_sleep=_sleep,
+        publish_retry=_on_retry,
+        prepare_retry=None,
+        hosted_commits_in_flight=None,
+        answer_shown=lambda: False,
+    ).build()
+
+
 async def run_agent(
     profile: ModelProfile,
     owner: OperationOwner,
@@ -1013,13 +1050,14 @@ async def run_agent(
         )
         try:
             timeout = asyncio.timeout(timeout_seconds)
+            retry_policy = _build_wire_retry_policy(owner)
             async with timeout:
                 response = await agent.run(
                     prompt,
                     stream=False,
                     session=None,
                     options=effective_chat_options(profile),
-                    client_kwargs={"loop_recorder": recorder},
+                    client_kwargs={"loop_recorder": recorder, "wire_retry_policy": retry_policy},
                 )
             messages = response.messages
             if timeout.expired():
