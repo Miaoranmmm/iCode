@@ -107,6 +107,7 @@ class ExtractionOptions:
     baseline_dir: Path | None = None
     tuning: str | None = None
     batch_cap: int | None = None
+    antigravity_source: Path | None = None
 
 
 @dataclass(slots=True)
@@ -171,14 +172,28 @@ def _settle_exception(report: RunReport, summary: dict[str, object] | None, phas
 
 
 def _references(project_dir: Path) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        (name, path.read_text(encoding="utf-8"))
-        for name in ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md")
-        if (path := project_dir / name).is_file()
+    from chrys.app.memory_hosts.review import _read_instruction_text
+
+    refs: list[tuple[str, str]] = []
+    candidates: tuple[tuple[str, Path], ...] = (
+        ("~/.gemini/GEMINI.md", Path.home() / ".gemini" / "GEMINI.md"),
+        ("GEMINI.md", project_dir / "GEMINI.md"),
+        ("AGENTS.md", project_dir / "AGENTS.md"),
+        ("CLAUDE.md", project_dir / "CLAUDE.md"),
+        ("CLAUDE.local.md", project_dir / "CLAUDE.local.md"),
     )
+    for label, path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            refs.append((label, _read_instruction_text(path)))
+        except OSError, UnicodeDecodeError:
+            continue
+    return tuple(refs)
 
 
 def _readers(options: ExtractionOptions, replay: ReplayManifest | None) -> dict[str, HistoryReader]:
+    from chrys.app.memory_hosts.antigravity.history import AntigravityHistoryReader
     from chrys.app.memory_hosts.claude_code.history import ClaudeHistoryReader
     from chrys.app.memory_hosts.codex_history import CodexHistoryReader
 
@@ -202,6 +217,15 @@ def _readers(options: ExtractionOptions, replay: ReplayManifest | None) -> dict[
         if source_dir is None:
             raise ExtractionError("source_required", "A Codex source directory is required.")
         readers["codex"] = CodexHistoryReader(
+            source_dir,
+            sessions=frozen_sessions if replay else options.sessions,
+            replay=replay is not None,
+        )
+    if options.antigravity_source is not None or "antigravity" in hosts:
+        source_dir = options.antigravity_source or fallback
+        if source_dir is None:
+            raise ExtractionError("source_required", "An Antigravity source is required.")
+        readers["antigravity"] = AntigravityHistoryReader(
             source_dir,
             sessions=frozen_sessions if replay else options.sessions,
             replay=replay is not None,
@@ -414,6 +438,7 @@ async def run_extraction(
                 options.baseline_dir,
                 options.claude_source,
                 options.codex_source,
+                options.antigravity_source,
                 options.project_dir,
                 Path(project.root) if project.root is not None else None,
             )
@@ -920,6 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("-C", type=Path, required=True)
     parser.add_argument("--claude-source", type=Path)
     parser.add_argument("--codex-source", type=Path)
+    parser.add_argument("--antigravity-source", type=Path)
     parser.add_argument("--model-profile")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--session", action="append", default=[])
@@ -992,6 +1018,7 @@ def _execute(args: argparse.Namespace, settings: Settings) -> int:
             args.baseline_dir,
             args.tuning,
             args.batch_cap,
+            antigravity_source=args.antigravity_source,
         )
         with hangup_as_interrupt() if isinstance(profile, CodexProfile) else nullcontext():
             report = asyncio.run(run_extraction(options, profile))

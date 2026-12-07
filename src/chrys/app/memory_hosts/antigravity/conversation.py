@@ -8,7 +8,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -448,6 +448,76 @@ def build_anchored_view(ticket: CallTicket, *, clock: AnchorClock | None = None)
     except MemoryOperationError:
         raise _source_error() from None
     return AnchoredView(ConversationView(messages=messages, current_session=ticket.conversation_id), signature)
+
+
+def extract_session_messages(
+    records: Sequence[tuple[int, JsonObject]],
+    session: str,
+) -> tuple[tuple[SourceMessage, ...], tuple[str, ...]]:
+    """Replay complete transcript records into verified messages and memory_read refs."""
+    snapshot = _Snapshot(active=[])
+    pending: tuple[int, int] | None = None
+    pending_calls: list[object] = []
+    consumed: set[int] = set()
+    for position, record in records:
+        record_type = record.get("type")
+        status = record.get("status")
+        step = record.get("step_index")
+        if (
+            not isinstance(record_type, str)
+            or record_type not in _KNOWN_TYPES
+            or not isinstance(status, str)
+            or status not in _KNOWN_STATUSES
+            or not isinstance(step, int)
+            or isinstance(step, bool)
+            or step < 0
+        ):
+            continue
+        if record_type == "GENERIC":
+            if pending is not None and pending[0] < step <= pending[1] and step not in consumed:
+                call = _object(pending_calls[step - pending[0] - 1])
+                if call is not None:
+                    snapshot.active.append(_Active(position, step, record, call))
+                consumed.add(step)
+                if len(consumed) == pending[1] - pending[0]:
+                    pending = None
+                    pending_calls = []
+                    consumed = set()
+            continue
+        pending = None
+        pending_calls = []
+        consumed = set()
+        if snapshot.active and step <= snapshot.active[-1].step:
+            _rewind(snapshot, step)
+        _append(snapshot, record, position, step)
+        if record_type == "PLANNER_RESPONSE" and status == "DONE":
+            calls = record.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                pending = (step, step + len(calls))
+                pending_calls = calls
+    messages: list[SourceMessage] = []
+    read_refs: list[str] = []
+    seen_refs: set[str] = set()
+    for item in snapshot.active:
+        source = _source(item, session)
+        if source is not None:
+            messages.append(source)
+        if item.record.get("type") == "PLANNER_RESPONSE" and item.record.get("status") == "DONE":
+            calls = item.record.get("tool_calls")
+            if isinstance(calls, list):
+                for raw_call in calls:
+                    call = _object(raw_call)
+                    if call is None or call.get("name") != "call_mcp_tool":
+                        continue
+                    call_args = _object(call.get("args"))
+                    if call_args is None or call_args.get("ToolName") != "memory_read":
+                        continue
+                    tool_args = _object(call_args.get("Arguments"))
+                    ref = tool_args.get("ref") if tool_args is not None else None
+                    if isinstance(ref, str) and ref and ref not in seen_refs:
+                        seen_refs.add(ref)
+                        read_refs.append(ref)
+    return tuple(messages), tuple(read_refs)
 
 
 def transcript_signature(transcript_path: str) -> TranscriptSignature:

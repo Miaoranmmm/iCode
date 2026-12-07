@@ -25,18 +25,22 @@ _EVENTS = frozenset({"SessionStart", "PreToolUse"})
 _ALLOW = {"decision": "allow"}
 
 
-def _arguments(argv: Sequence[str] | None) -> tuple[str | None, str | None]:
+def _arguments(argv: Sequence[str] | None) -> tuple[str | None, str | None, str | None]:
     """Read the hook's own flags without letting argparse exit a host process."""
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     parser.add_argument("--event")
     parser.add_argument("--server")
+    parser.add_argument("--auto-extract-profile")
     try:
         args, _ = parser.parse_known_args(argv)
     except argparse.ArgumentError:
-        return None, None
+        return None, None, None
     event = args.event if args.event in _EVENTS else None
     server = args.server if isinstance(args.server, str) and args.server else None
-    return event, server
+    auto_extract_profile = (
+        args.auto_extract_profile if isinstance(args.auto_extract_profile, str) and args.auto_extract_profile else None
+    )
+    return event, server, auto_extract_profile
 
 
 def memory_call(payload: Mapping[str, object], server: str | None) -> tuple[str, Mapping[str, object]] | None:
@@ -138,13 +142,19 @@ async def session_start(
     output: TextIO,
     diagnostic: TextIO,
     tuning: MemoryTuning,
+    auto_extract_profile: str | None = None,
 ) -> None:
-    """Offer the workspace catalog once, and only to the root conversation."""
-    from chrys.app.memory_hosts.antigravity.registry import session_project_directory
+    """Offer the slim workspace catalog once, record the root session, and optionally trigger maintenance."""
+    from pathlib import Path
+
+    from chrys.app.memory_hosts.antigravity.history import record_session, sessions_index_path
+    from chrys.app.memory_hosts.antigravity.registry import session_project_directory, transcript_in_artifacts_dir
+    from chrys.app.memory_hosts.claude_code.auto_extract import maybe_start_antigravity
     from chrys.service.memory.operations import MemoryReader
     from chrys.service.memory.project import bind_project
     from chrys.service.memory.render import render_workspace_catalog
     from chrys.service.memory.rules import rules_for
+    from chrys.service.memory.storage.file_store import FileMemoryStore
     from chrys.service.memory.storage.store import MemoryOperationError
     from chrys.service.memory.usage import usage_for
 
@@ -159,12 +169,37 @@ async def session_start(
             project = bind_project(directory)
         except MemoryOperationError, OSError:
             diagnostic.write("Memory project binding is unavailable; only global memories are available.\n")
+    if isinstance(store, FileMemoryStore) and project is not None and project.project_id is not None:
+        transcript = _text(payload, "transcriptPath")
+        artifacts = _text(payload, "artifactDirectoryPath")
+        if transcript is not None and artifacts is not None and transcript_in_artifacts_dir(transcript, artifacts):
+            try:
+                record_session(
+                    store.root,
+                    conversation_id=conversation,
+                    project_id=project.project_id,
+                    project_dir=directory or "",
+                    transcript_path=transcript,
+                )
+            except OSError:
+                diagnostic.write("Memory session index could not be updated.\n")
+        if auto_extract_profile is not None and directory is not None:
+            try:
+                maybe_start_antigravity(
+                    store.root,
+                    sessions_index_path(store.root),
+                    Path(directory),
+                    auto_extract_profile,
+                    project.project_id,
+                )
+            except Exception:
+                diagnostic.write("Memory background maintenance could not start.\n")
     usage = usage_for(store)
     latest_used = (await usage.read()).latest_used if usage is not None else None
     snapshot = await MemoryReader(store, project).catalog()
     rule_list = rules_for(store, project)
     rules = await rule_list.read((*snapshot.project, *snapshot.global_)) if rule_list is not None else ()
-    text = render_workspace_catalog(snapshot, rules=rules, tuning=tuning, latest_used=latest_used)
+    text = render_workspace_catalog(snapshot, rules=rules, tuning=tuning, latest_used=latest_used, include_topics=False)
     if text is None:
         return
     output.write(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}, ensure_ascii=False) + "\n")
@@ -178,7 +213,7 @@ def _emit(text: str) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one hook process; captured failures never block the host."""
-    event, server = _arguments(argv)
+    event, server, auto_extract_profile = _arguments(argv)
     fallback = "{}" if event != "PreToolUse" else json.dumps(_ALLOW)
     if event is None:
         # An event this hook does not serve: answer without touching stdin.
@@ -234,6 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output=output,
                 diagnostic=sys.stderr,
                 tuning=tuning,
+                auto_extract_profile=auto_extract_profile,
             )
         )
         return _emit(output.getvalue() or "{}")

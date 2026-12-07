@@ -32,7 +32,13 @@ REVIEW_CLAIM_SECONDS = 60 * 60
 REVIEW_INTERVAL_SECONDS = 24 * 60 * 60
 FAILURE_NOTICE_SECONDS = 7 * 24 * 60 * 60
 STATUS_LIMIT = 4096
-_JOB_LABELS = {"claude": "Claude Code extraction", "codex": "Codex extraction", "review": "memory review"}
+_JOB_LABELS = {
+    "claude": "Claude Code extraction",
+    "codex": "Codex extraction",
+    "antigravity": "Antigravity extraction",
+    "review": "memory review",
+    "antigravity-review": "Antigravity memory review",
+}
 # Exits that only say the job was stopped from outside (Ctrl+C, SIGHUP, SIGTERM, e.g. at shutdown).
 _STOPPED = frozenset({130, -1, -2, -15})
 # Runs isolated from site-packages, so a job that cannot even import still leaves its exit code.
@@ -95,8 +101,8 @@ def _launch(root: Path, key: str, host: str, source_dir: Path, project_dir: Path
             kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
-        job = (
-            [
+        if host in {"review", "antigravity-review"}:
+            job = [
                 sys.executable,
                 "-m",
                 "chrys.app.memory_hosts.review",
@@ -106,24 +112,31 @@ def _launch(root: Path, key: str, host: str, source_dir: Path, project_dir: Path
                 str(root.parent),
                 "--model-profile",
                 selector,
+                "--host",
+                "antigravity" if host == "antigravity-review" else "claude-code",
                 "--automatic",
             ]
-            if host == "review"
-            else [
+        else:
+            source_flag = {
+                "claude": "--claude-source",
+                "codex": "--codex-source",
+                "antigravity": "--antigravity-source",
+            }[host]
+            batch_cap = 4 if host == "antigravity" else BATCH_CAP
+            job = [
                 sys.executable,
                 "-m",
                 "chrys.app.memory_hosts.extract",
                 "-C",
                 str(project_dir),
-                {"claude": "--claude-source", "codex": "--codex-source"}[host],
+                source_flag,
                 str(source_dir),
                 "--model-profile",
                 selector,
                 "--batch-cap",
-                str(BATCH_CAP),
+                str(batch_cap),
                 "--auto-extract-lock",
             ]
-        )
         status = logs / f"{digest}.status"
         argv = [sys.executable, "-I", "-S", "-c", _JOB_WRAPPER, str(status), _JOB_LABELS[host], *job]
         subprocess.Popen(  # noqa: S603 - fixed interpreter and modules; values are separate argv entries.
@@ -149,7 +162,7 @@ def _review_due(memory_root: Path, project_id: str, launched_at: float | None) -
     # Enough pending entries to fill one window costs down to the claim's own hourly cooldown,
     # until three runs in a row record nothing new or a run fails without recording any review.
     return (
-        state.policy == REVIEW_VERSION
+        state.policy in {REVIEW_VERSION, "prune-v1"}
         and state.failures == 0
         and state.idle_runs < 3
         and state.pending_count >= WINDOW_FILL_COUNT
@@ -192,6 +205,47 @@ def maybe_start(memory_root: Path, source_dir: Path, project_dir: Path, selector
                 atomic_write_owner_only_bytes(root / "state.json", json.dumps(state, ensure_ascii=True).encode("utf-8"))
             except Exception as failure:
                 # A failed host must not prevent admission of the other host.
+                error = error or failure
+        if error is not None:
+            raise error
+    finally:
+        lock.release()
+
+
+def maybe_start_antigravity(
+    memory_root: Path,
+    sessions_index: Path,
+    project_dir: Path,
+    selector: str,
+    project_id: str,
+) -> None:
+    """Process Antigravity extraction and prune-v1 review claims under the shared state lock."""
+    root = memory_root / "auto-extract"
+    ensure_private_directory(root)
+    lock = private_file_lock(root / "state.lock", STATE_LOCK_TIMEOUT_SECONDS)
+    try:
+        lock.acquire()
+    except TimeoutError:
+        return
+    try:
+        claims = [
+            (f"antigravity|{project_id}", "antigravity", sessions_index),
+            (f"antigravity-review|{project_id}", "antigravity-review", memory_root),
+        ]
+        state = _state(root / "state.json")
+        error: Exception | None = None
+        for key, host, directory in claims:
+            previous = state.get(key)
+            interval = REVIEW_CLAIM_SECONDS if host == "antigravity-review" else INTERVAL_SECONDS
+            if previous is not None and 0 <= time.time() - previous < interval:
+                continue
+            try:
+                if host == "antigravity-review" and not _review_due(memory_root, project_id, previous):
+                    continue
+                _launch(root, key, host, directory, project_dir, selector)
+                state[key] = time.time()
+                atomic_write_owner_only_bytes(root / "state.json", json.dumps(state, ensure_ascii=True).encode("utf-8"))
+            except Exception as failure:
                 error = error or failure
         if error is not None:
             raise error

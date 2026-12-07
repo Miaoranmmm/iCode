@@ -61,6 +61,7 @@ _WORKSPACE_HEADER: Final = _HEADER.replace(
 )
 _RULES_HEADER: Final = "Rules that apply across tasks:\n"
 _NEW_HEADER: Final = "New since the last review:\n"
+_ACTIVE_HEADER: Final = "Other active memories:\n"
 
 _READ_BUDGET: Final = 4000 * TOKEN_UNITS_PER_TOKEN
 _TRUNCATED: Final = "…[truncated]"
@@ -319,8 +320,12 @@ def render_workspace_catalog(
     rules: Sequence[str] = (),
     tuning: MemoryTuning = V0,
     latest_used: Mapping[str, str] | None = None,
+    include_topics: bool = True,
 ) -> str | None:
     """Offer selected rules, unreviewed entries, and routes to every topic.
+
+    When *include_topics* is False, omit the collapsed topic table and list the
+    remaining active entries directly within the remaining catalog budget.
 
     This host-facing catalog is independent of the historical extraction
     catalog, whose header, rows and budgets remain frozen for replay.
@@ -331,10 +336,6 @@ def render_workspace_catalog(
     by_ref = {item.ref: item for item in items}
     selected = [by_ref[ref] for ref in dict.fromkeys(rules) if ref in by_ref]
     selected_refs = {item.ref for item in selected}
-    fresh = sorted(
-        (item for item in items if item.topic is None and item.ref not in selected_refs), key=lambda item: item.ref
-    )
-    fresh.sort(key=lambda item: datetime.fromisoformat(item.created or item.updated), reverse=True)
     header = _WORKSPACE_HEADER
     if tuning.guidance_strength == "describe":
         header = header.replace("Read an entry with memory_read before relying on it. ", "")
@@ -343,6 +344,21 @@ def render_workspace_catalog(
     available = budget - tokenizer.count_token_units(header + _FOOTER)
     if available < 0:
         return None
+    if not include_topics:
+        selected_text = _workspace_section(
+            _RULES_HEADER,
+            selected,
+            min(available, RULES_TOKEN_BUDGET * TOKEN_UNITS_PER_TOKEN),
+            tokenizer,
+        )
+        available -= tokenizer.count_token_units(selected_text)
+        rest = _ordered_items([item for item in items if item.ref not in selected_refs], latest_used)
+        rest_text = _workspace_section(_ACTIVE_HEADER, rest, available, tokenizer, new=True)
+        return header + selected_text + rest_text + _FOOTER
+    fresh = sorted(
+        (item for item in items if item.topic is None and item.ref not in selected_refs), key=lambda item: item.ref
+    )
+    fresh.sort(key=lambda item: datetime.fromisoformat(item.created or item.updated), reverse=True)
     table = _workspace_topic_table(
         topic_groups(items, latest_used), min(available, TOPIC_TABLE_BUDGET * TOKEN_UNITS_PER_TOKEN), tokenizer
     )
