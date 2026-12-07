@@ -176,6 +176,18 @@ _PAIRING = PairingPolicy(
 logger = logging.getLogger(__name__)
 
 
+def _log_executor_error(kind: str, error: Exception) -> None:
+    """Log only exception type and optional HTTP status code without leaking prompt or secret text."""
+    status = getattr(error, "status_code", None)
+    cause = type(error.__cause__).__name__ if error.__cause__ is not None else None
+    parts = [f"kind={kind}", f"error={type(error).__name__}"]
+    if isinstance(status, int) and not isinstance(status, bool):
+        parts.append(f"status_code={status}")
+    if cause is not None:
+        parts.append(f"cause={cause}")
+    logger.warning("Memory executor failure: %s", " ".join(parts))
+
+
 Wire = Literal["responses", "messages"]
 _PREPARED_KEY = object()
 _COMMON_OPTIONS = frozenset(
@@ -1020,7 +1032,8 @@ async def run_agent(
         except asyncio.CancelledError:
             owner.cancel_requested = True
             guard.termination, guard.stop_reason = "cancelled", "cancelled"
-        except Exception:
+        except Exception as error:
+            _log_executor_error("client_or_validation_error", error)
             guard.fail("client_or_validation_error")
     except OperationNotAdmitted:
         owner.cancel_requested = True
@@ -1028,7 +1041,8 @@ async def run_agent(
     except asyncio.CancelledError:
         owner.cancel_requested = True
         guard.termination, guard.stop_reason = "cancelled", "cancelled"
-    except Exception:
+    except Exception as error:
+        _log_executor_error("executor_setup_error", error)
         guard.fail("executor_setup_error")
     finally:
         try:
