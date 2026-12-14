@@ -304,6 +304,7 @@ async def build_agent(
     background_tasks: BackgroundTasks | None = None,
     persist_recovery_now: Callable[[], Awaitable[bool]] | None = None,
     turn_context: TurnContextHolder | None = None,
+    tui_memory: bool = False,
     allow_user_interaction: bool = True,
     shows_answer_text: bool = True,
     sub_agent_shows_answer_text: bool = True,
@@ -543,6 +544,12 @@ async def build_agent(
 
         await import_off_loop(*tool_packs.IMPLEMENTATION_MODULES)
 
+        memory = None
+        if tui_memory and settings.memory_enabled and allow_user_interaction and workspace is not None and session_id:
+            from chrys.service.tools.builtins.memory import bind_native_memory
+
+            memory = await bind_native_memory(workspace.primary_cwd, settings.memory_root_dir, session_id)
+
         builtin_categories = profile.tools.builtins
         tool_build = tool_packs.ToolBuild(
             tools=profile.tools,
@@ -560,6 +567,7 @@ async def build_agent(
             session_wide_background=allow_user_interaction,
             todo_tracker=todo_tracker,
             event_bus=bus,
+            memory=memory,
         )
         assembled_tools = await tool_packs.assemble_tools(tool_build)
         web_tools = assembled_tools.web
@@ -901,6 +909,8 @@ async def build_agent(
             mcp_instructions_provider=mcp_adapter.render_instructions_reminder if mcp_adapter is not None else None,
             file_change_provider=file_change_provider,
             extension_contexts=extensions.contexts,
+            memory_catalog_provider=memory.catalog if memory is not None else None,
+            memory_catalog_name=memory.catalog_name if memory is not None else "",
         )
 
         # Wire up Phase 4 LAST_WORDS generator for the main agent.  Sub-agents
@@ -1071,6 +1081,7 @@ async def build_agent(
             background_tasks=background_tasks,
             shows_answer_text=shows_answer_text,
             extension_hooks=extensions.tool_hooks,
+            capture_memory_sources=memory is not None,
         )
 
         return AgentBuildResult(

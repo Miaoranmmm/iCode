@@ -7,9 +7,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 
 from chrys.app.memory_hosts.antigravity.conversation import (
     TranscriptSignature,
@@ -40,9 +40,11 @@ from chrys.app.memory_hosts.host_process import (
     find_host_matching,
     verify_host_matching,
 )
+from chrys.service.memory.operations import DeleteApproval
 from chrys.service.memory.project import bind_project
-from chrys.service.memory.storage.store import MemoryOperationError, MemoryScope
+from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryOperationError, MemoryScope
 
+_HOST = "antigravity"
 _CONVERSATION = "antigravity.google/conversation_id"
 _ROOT_CONVERSATION = "antigravity.google/root_conversation_id"
 _ARTIFACTS_DIR = "antigravity.google/artifacts_dir"
@@ -88,6 +90,25 @@ def _step_index(metadata: Mapping[str, object]) -> int:
     return int(suffix)
 
 
+def _delete_approval(ticket: CallTicket, tool_name: str, arguments: object) -> DeleteApproval | None:
+    """The host-issued half of a deletion: a consumed ticket bound to this exact call.
+
+    The ticket's argument digest was checked against *arguments* by
+    ``consume_ticket``; this only names the ref and version that digest covers.
+    """
+    if tool_name != "memory_delete":
+        return None
+    if not isinstance(arguments, dict):
+        raise _source_error()
+    ref, version = arguments.get("ref"), arguments.get("version")
+    if not isinstance(ref, str) or not ref or not isinstance(version, str) or not version:
+        raise _source_error()
+    token = (
+        f"{ticket.host.pid}:{ticket.host.started_us}:{ticket.conversation_id}:{ticket.step_idx}:{ticket.args_sha256}"
+    )
+    return DeleteApproval(ref=ref, version=version, ticket=token)
+
+
 class AntigravityProvider:
     """Use one startup HostKey and one single-use ticket per request.
 
@@ -116,7 +137,8 @@ class AntigravityProvider:
         if metadata is None:
             if writing:
                 raise _source_error()
-            return ReadContext(None)
+            # No identity, no readable scope: the reader never falls back to global memory.
+            return ReadContext(())
         call = _Call(
             _text(metadata, _CONVERSATION),
             _text(metadata, _ROOT_CONVERSATION),
@@ -153,16 +175,18 @@ class AntigravityProvider:
     def _project(self, ticket: CallTicket) -> MemoryScope | None:
         directory = ticket.project_dir
         if directory is None:
-            return None
+            # Only a host ticket that explicitly authorized a no-project session
+            # may use global memory; an absent workspace is never silently global.
+            if ticket.allow_global_without_project:
+                return None
+            raise _workspace_error()
         if not os.path.isabs(directory) or not os.path.isdir(directory):
             raise _workspace_error()
         try:
             return bind_project(directory)
         except MemoryOperationError, OSError:
-            if not os.path.isdir(directory):
-                raise _workspace_error() from None
-            sys.stderr.write("Memory: project binding is unavailable; only global memory is available.\n")
-            return None
+            # A failed binding is an unavailable workspace, never a global fallback.
+            raise _workspace_error() from None
 
     def _recheck(self, ticket: CallTicket) -> None:
         host = self.host
@@ -180,12 +204,20 @@ class AntigravityProvider:
         if transcript_signature(ticket.transcript_path) != signature:
             raise _source_error()
 
+    def _confirm_write(self, ticket: CallTicket, signature: TranscriptSignature, project: MemoryScope | None) -> None:
+        self._recheck(ticket)
+        rebound = self._project(ticket)
+        if (rebound.project_id if rebound else None) != (project.project_id if project else None):
+            raise _workspace_error()
+        self._confirm_transcript(ticket, signature)
+
     def _read(self, call: _Call, tool_name: str, arguments: object) -> ReadContext:
         ticket = self._consume(call, tool_name, arguments)
         project = self._project(ticket)
         validate_anchor(ticket)
         self._recheck(ticket)
-        return ReadContext(project, session_id=ticket.conversation_id)
+        scopes = (GLOBAL_SCOPE,) if project is None else (project, GLOBAL_SCOPE)
+        return ReadContext(scopes, session_id=ticket.conversation_id)
 
     def _write(self, call: _Call, tool_name: str, arguments: object) -> WriteContext:
         ticket = self._consume(call, tool_name, arguments)
@@ -198,7 +230,15 @@ class AntigravityProvider:
             raise
         self._recheck(ticket)
         self._confirm_transcript(ticket, anchored.signature)
-        return WriteContext(project, anchored.view)
+        writable = (GLOBAL_SCOPE,) if project is None else (project, GLOBAL_SCOPE)
+        approval = _delete_approval(ticket, tool_name, arguments)
+        return WriteContext(
+            writable,
+            anchored.view,
+            host=_HOST,
+            delete_approval=approval,
+            before_commit=partial(self._confirm_write, ticket, anchored.signature, project),
+        )
 
     async def read_tool_context(
         self, tool_name: str, arguments: object, metadata: Mapping[str, object] | None

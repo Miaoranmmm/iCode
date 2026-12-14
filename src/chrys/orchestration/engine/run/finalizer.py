@@ -377,7 +377,7 @@ class TurnFinalizer:
         waited_hook_operation_ids: list[str],
     ) -> bool:
         """Save the session, fire after-turn hooks, then drain turn hooks."""
-        saved = await self._writer.save_current_session()
+        saved = await self._writer.save_current_session(memory_turn=not failed)
         if saved:
             self._turn_state.lease.record_current_run_final_save()
         await self._record_trajectory_after_save()

@@ -135,6 +135,9 @@ class CallTicket:
     server_name: str
     tool_name: str
     args_sha256: str
+    # The host explicitly authorized a session with no project workspace, so
+    # only global memory may be used. A missing workspace alone never does.
+    allow_global_without_project: bool = False
 
 
 def _source_error() -> MemoryOperationError:
@@ -154,6 +157,7 @@ def _encode(ticket: CallTicket) -> bytes:
         "server_name": ticket.server_name,
         "tool_name": ticket.tool_name,
         "args_sha256": ticket.args_sha256,
+        "allow_global_without_project": ticket.allow_global_without_project,
     }
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
 
@@ -172,6 +176,7 @@ def _decode(payload: bytes) -> CallTicket:
         "server_name",
         "tool_name",
         "args_sha256",
+        "allow_global_without_project",
     }:
         raise ValueError("Ticket fields do not match.")
     pid, started, step = data["host_pid"], data["host_started_us"], data["step_idx"]
@@ -181,6 +186,9 @@ def _decode(payload: bytes) -> CallTicket:
         raise ValueError("Ticket host start is invalid.")
     if not isinstance(step, int) or isinstance(step, bool) or step < 0:
         raise ValueError("Ticket step is invalid.")
+    allow_global = data["allow_global_without_project"]
+    if not isinstance(allow_global, bool):
+        raise ValueError("Ticket no-project authorization is invalid.")
     fields: dict[str, str] = {}
     for name in ("conversation_id", "root_conversation_id", "artifacts_dir", "transcript_path"):
         value = data[name]
@@ -206,6 +214,7 @@ def _decode(payload: bytes) -> CallTicket:
         fields["server_name"],
         fields["tool_name"],
         fields["args_sha256"],
+        allow_global,
     )
 
 

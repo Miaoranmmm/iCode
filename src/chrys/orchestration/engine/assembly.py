@@ -40,11 +40,14 @@ from chrys.service.session.history import SessionHistoryManager
 from chrys.service.session.persistence import SessionPersistence
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.profiles.agents.schema import MCPServerConfig
     from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.session.memory_sources import PersistedMemoryTurn
     from chrys.service.state.store import StateStore
 
 
@@ -68,6 +71,7 @@ def assemble_agent_engine(
     initial_workspace: Workspace | None = None,
     on_successful_turn: Callable[[], None] | None = None,
     on_turn_started: Callable[[], None] | None = None,
+    on_memory_turn_saved: Callable[[PersistedMemoryTurn], Awaitable[None]] | None = None,
     allow_user_interaction: bool = True,
     surface: SessionSurface | None = None,
     record_hook_runs: bool = False,
@@ -115,6 +119,7 @@ def assemble_agent_engine(
         current=current,
         turn_state=turn_state,
         workspace_change_tracker=workspace_change_tracker,
+        on_memory_turn_saved=on_memory_turn_saved,
     )
     hooks = TurnHookDispatcher(session=session, current=current)
 

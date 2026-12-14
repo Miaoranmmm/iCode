@@ -96,6 +96,8 @@ class ReminderInputs(TypedDict):
     mcp_instructions_provider: NotRequired[Callable[[], str | None] | None]
     file_change_provider: NotRequired[Callable[[], str | None] | None]
     extension_contexts: NotRequired[Sequence[BoundContext]]
+    memory_catalog_provider: NotRequired[Callable[[], Awaitable[str | None]] | None]
+    memory_catalog_name: NotRequired[str]
 
 
 class LastWordsInputs(TypedDict):

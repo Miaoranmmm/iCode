@@ -188,6 +188,11 @@ def main() -> int:
         from chrys.app.cli.run import main as run_main
 
         return run_main(argv[1:])
+    if argv[:2] == ["memory", "maintain"]:
+        from chrys.app.memory_hosts.maintain import main as maintain_main
+        from chrys.service.session.memory_sources import ICODE_MEMORY_HOST
+
+        return maintain_main(argv[2:], default_host=ICODE_MEMORY_HOST)
     if argv and argv[0] == "agent":
         from chrys.app.cli.profiles import agents_main
 

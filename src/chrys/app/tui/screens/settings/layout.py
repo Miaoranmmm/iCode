@@ -557,6 +557,9 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "tools.result.ceiling_tokens",
         "app.dev_mode",
         "context.warn_threshold_pct",
+        "memory.enabled",
+        "memory.maintain_enabled",
+        "memory.root_dir",
         # Keep the backend/config surface while its product UX is undecided.
         "trajectory.verify_commands",
         # Web-tool tuning knobs settable via the user settings file; the panel

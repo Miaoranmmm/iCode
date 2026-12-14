@@ -209,10 +209,12 @@ class TurnBindings:
         background_tasks: BackgroundTasks | None = None,
         shows_answer_text: bool = True,
         extension_hooks: ExtensionToolHooks | None = None,
+        capture_memory_sources: bool = False,
     ) -> None:
         self.resource_scope = conversation
         self._agent = agent
         self._session = session
+        self._capture_memory_sources = capture_memory_sources
         self._bus = event_bus
         self.approval = approval_middleware
         self._ask_user = ask_user_middleware
@@ -627,6 +629,12 @@ class TurnBindings:
 
     async def begin(self, request: RunRequest, resources: PassResources) -> None:
         """Start presentation and validation inside the backend pass try."""
+        if self._capture_memory_sources:
+            from chrys.service.session.memory_sources import LIVE_USER_MESSAGES_KEY
+
+            self._session.state[LIVE_USER_MESSAGES_KEY] = tuple(
+                message for message in request.messages if message.role == "user"
+            )
         self._bound_emitter = self._invocation_publishers.bind(request.origin)
         self.approval.bind_publisher(self._emitter)
         self.tool_events.bind_origin(request.origin)

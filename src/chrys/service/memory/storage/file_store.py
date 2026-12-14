@@ -6,28 +6,33 @@ Layout::
 
     <root>/global/<id>.md
     <root>/projects/<project id>/<id>.md
-    <root>/projects/<project id>/project.json   # where the project was, for display
-
-An archived entry moves to the scope's ``archive/<id>.md``; it leaves catalog,
-listing, search caps and review, while ``get`` and ``search`` still find it.
+    <root>/global/deleted.json                 # retired ids and source keys
+    <root>/global/.trash/                      # automatic deletion copies, 30-day TTL
+    <root>/projects/<project id>/project.json  # where the project was, for display
 
 Each scope directory has a ``.lock`` that every writer holds for the whole
-check-and-write; reads take no lock because files are replaced atomically. A
-version is the first 16 hex digits of the file's SHA-256, so a hand edit
-changes it. A file that does not parse is quarantined: listed with its reason
-and deletable, never repaired, overwritten or shown as an entry.
+check-and-write. A read takes no lock: it lists the directory, then reads the
+registry, so a retirement committed in between is never served and a file
+removed in between is simply absent. A writer retries removing the files of
+ids a committed retirement left behind. A version is the first 16 hex digits of
+the file's SHA-256, so a hand edit changes it. A file that does not parse is
+quarantined: listed with its reason and deletable, never repaired, overwritten
+or shown as an entry. Every file is read through the bounded owner-verified
+reader before it is parsed, so a planted huge or linked file cannot exhaust
+memory.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import secrets
 import stat
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,29 +40,41 @@ from typing import Any, Final
 
 import yaml
 
-from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_regular_binary
+from chrys.foundation.platform.files import (
+    atomic_write_owner_only_bytes,
+    read_owner_verified_bounded,
+)
 from chrys.foundation.util.lock import FileLock
 from chrys.service.memory.render import render_entry_with_completeness
+from chrys.service.memory.storage.deleted import (
+    LOCK_TIMEOUT_SECONDS,
+    DeletedRegistry,
+    DeletedSource,
+    backup_to_trash,
+    is_hidden,
+    is_retired,
+    prune_trash,
+    read_registry,
+    scope_locks,
+    source_is_retired,
+    source_key,
+    validate_registry,
+    with_retired,
+    write_registry,
+)
 from chrys.service.memory.storage.layout import scope_directory
 from chrys.service.memory.storage.store import (
     ENTRY_ID_RE,
-    GLOBAL_SCOPE,
     MAX_ENTRIES_PER_SCOPE,
     MAX_ENTRY_BYTES,
     MAX_SEARCH_TERMS,
-    MEMORY_TYPES,
     PROJECT_ID_RE,
-    QUOTE_VIAS,
     SCHEMA_VERSION,
     SCOPE_NAMES,
     SEARCH_PAGE_SIZE,
     WRITERS,
     CatalogItem,
-    ConsolidateResult,
-    Context,
     CreateResult,
-    Evidence,
-    FileEvidence,
     MemoryEntry,
     MemoryEntryDraft,
     MemoryInputRejected,
@@ -65,13 +82,10 @@ from chrys.service.memory.storage.store import (
     MemoryScope,
     MergeResult,
     ProjectInfo,
-    Quote,
-    ReferenceEvidence,
     ScopeName,
     StoredMemory,
-    ToolResultEvidence,
     UnreadableMemory,
-    UserReportEvidence,
+    UserQuote,
     draft_problems,
     format_ref,
     is_zoned_timestamp,
@@ -79,31 +93,24 @@ from chrys.service.memory.storage.store import (
     payload_key,
     utc_text,
     validate_draft,
+    with_retained_sources,
 )
 
 logger = logging.getLogger(__name__)
 
-LOCK_TIMEOUT_SECONDS: Final = 5.0
 _ENTRY_SUFFIX: Final = ".md"
 _PROJECT_FILE: Final = "project.json"
-_ARCHIVE_DIR: Final = "archive"
 _FIELDS: Final = (
     "schema",
     "id",
-    "type",
     "scope",
+    "pinned",
     "title",
     "applies_when",
     "created",
     "updated",
     "written_by",
-    "quotes",
-    "context",
-    "evidence",
-    "status",
-    "status_basis",
-    "merged_from",
-    "topic",
+    "sources",
 )
 
 
@@ -114,8 +121,13 @@ class _Unreadable(Exception):
 class FileMemoryStore:
     """``MemoryStore`` over Markdown files under *root* (normally ``<config dir>/memory``)."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, before_commit: Callable[[], None] | None = None) -> None:
         self._root = root
+        self._before_commit = before_commit
+
+    def _confirm_commit(self) -> None:
+        if self._before_commit is not None:
+            self._before_commit()
 
     @property
     def root(self) -> Path:
@@ -132,47 +144,29 @@ class FileMemoryStore:
         directory = self._scope_dir(scope)
 
         def read() -> StoredMemory:
-            try:
-                return _read_stored(directory / f"{name}{_ENTRY_SUFFIX}", scope.scope, ref)
-            except MemoryInputRejected as error:
-                if error.kind != "memory_not_found":
-                    raise
-                archived = _read_stored(directory / _ARCHIVE_DIR / f"{name}{_ENTRY_SUFFIX}", scope.scope, ref)
-                return replace(archived, archived=True)
-
-        return await _run(read)
-
-    async def read_version_bytes(self, scope: MemoryScope, ref: str, version: str) -> bytes:
-        """Return the exact original bytes only while their stored version matches."""
-        name = _ref_name(scope, ref)
-
-        def read() -> bytes:
-            data = _read_bytes(self._scope_dir(scope) / f"{name}{_ENTRY_SUFFIX}", ref, limit=MAX_ENTRY_BYTES)
-            _check_version(ref, _version(data), version)
-            return data
+            registry = read_registry(directory, strict=True)
+            if is_retired(registry, name) or is_hidden(registry, name):
+                raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
+            return _read_stored(directory / f"{name}{_ENTRY_SUFFIX}", scope.scope, ref)
 
         return await _run(read)
 
     async def search(
-        self, scope: MemoryScope, query: str, cursor: str | None = None, *, with_global: bool = False
+        self, scopes: Sequence[MemoryScope], query: str, cursor: str | None = None
     ) -> tuple[list[StoredMemory], str | None]:
         offset = _cursor_offset(cursor)
-        scopes = [scope, GLOBAL_SCOPE] if with_global and scope.scope == "project" else [scope]
 
         def scan_all() -> list[StoredMemory]:
             found: list[StoredMemory] = []
             for each in scopes:
-                directory = self._scope_dir(each)
-                valid, _ = _scan(directory, each.scope)
+                valid, _ = _scan(self._scope_dir(each), each.scope)
                 if len(valid) > MAX_ENTRIES_PER_SCOPE:
                     raise MemoryOperationError(
                         "memory_full",
                         f"The {each.scope} memory holds more than {MAX_ENTRIES_PER_SCOPE} entries, "
                         "too many to search; delete some first.",
                     )
-                found.extend(stored for stored in valid if stored.entry.status is None)
-                archived, _ = _scan(directory / _ARCHIVE_DIR, each.scope, archived=True)
-                found.extend(stored for stored in archived if stored.entry.status is None)
+                found.extend(valid)
             return found
 
         ranked = _rank(await _run(scan_all), query)
@@ -184,16 +178,14 @@ class FileMemoryStore:
         return [
             CatalogItem(
                 ref=stored.entry.ref,
-                type=stored.entry.type,
                 title=stored.entry.title,
-                applies_when=stored.entry.applies_when,
                 updated=stored.entry.updated,
-                topic=stored.entry.topic,
                 created=stored.entry.created,
-                merged_from=stored.entry.merged_from,
+                pinned=stored.entry.pinned,
+                applies_when=stored.entry.applies_when,
+                body=stored.entry.body,
             )
             for stored in await self.list_entries(scope)
-            if stored.entry.status is None
         ]
 
     async def unreadable(self, scope: MemoryScope) -> list[UnreadableMemory]:
@@ -210,283 +202,403 @@ class FileMemoryStore:
 
     async def create(self, scope: MemoryScope, draft: MemoryEntryDraft) -> CreateResult:
         validate_draft(draft, scope=scope.scope)
-        return await _run(lambda: self._create(scope, draft))
+        result = await self.create_guarded(scope, draft)
+        if result is None:
+            raise MemoryOperationError(
+                "memory_store_unavailable", "These words were deleted from this scope; nothing was saved."
+            )
+        return result
 
-    async def update(
-        self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool = False
-    ) -> str:
+    async def create_guarded(
+        self,
+        scope: MemoryScope,
+        draft: MemoryEntryDraft,
+        other_scopes: Sequence[MemoryScope] = (),
+        *,
+        host: str = "",
+    ) -> CreateResult | None:
+        return await _run(lambda: self.create_guarded_sync(scope, draft, tuple(other_scopes), host=host))
+
+    def create_guarded_sync(
+        self,
+        scope: MemoryScope,
+        draft: MemoryEntryDraft,
+        other_scopes: Sequence[MemoryScope] = (),
+        *,
+        host: str = "",
+    ) -> CreateResult | None:
+        """``create_guarded`` in the calling thread, for a transaction that must not span an ``await``."""
+        validate_draft(draft, scope=scope.scope)
+        return self._create(scope, draft, tuple(other_scopes), host)
+
+    async def update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
         name = _ref_name(scope, ref)
         validate_draft(draft, scope=scope.scope)
-        return await _run(lambda: self._update(scope, name, ref, version, draft, keep_updated=keep_updated))
+        return await _run(lambda: self._update(scope, name, ref, version, draft))
 
-    async def delete(self, scope: MemoryScope, ref: str, version: str) -> None:
+    async def update_guarded(
+        self,
+        scope: MemoryScope,
+        ref: str,
+        version: str,
+        draft: MemoryEntryDraft,
+        other_scopes: Sequence[MemoryScope] = (),
+        *,
+        host: str = "",
+    ) -> str | None:
+        """Update under the same fixed two-scope lock order as ``create_guarded``.
+
+        ``None`` means one of the draft's source keys is retired in either
+        scope; the entry is left exactly as it was.
+        """
+        return await _run(lambda: self.update_guarded_sync(scope, ref, version, draft, tuple(other_scopes), host=host))
+
+    def update_guarded_sync(
+        self,
+        scope: MemoryScope,
+        ref: str,
+        version: str,
+        draft: MemoryEntryDraft,
+        other_scopes: Sequence[MemoryScope] = (),
+        *,
+        host: str = "",
+    ) -> str | None:
+        """``update_guarded`` in the calling thread, for a transaction that must not span an ``await``."""
         name = _ref_name(scope, ref)
-        await _run(lambda: self._delete(scope, name, ref, version))
+        validate_draft(draft, scope=scope.scope)
+        return self._update_guarded(scope, name, ref, version, draft, tuple(other_scopes), host)
+
+    async def delete(
+        self, scope: MemoryScope, ref: str, version: str, *, keep_copy: bool = False, host: str = ""
+    ) -> StoredMemory:
+        name = _ref_name(scope, ref)
+        return await _run(lambda: self._delete(scope, name, ref, version, keep_copy, host))
+
+    async def delete_duplicate(self, scope: MemoryScope, ref: str, version: str, *, host: str = "") -> StoredMemory:
+        """Retire a duplicate only while an equivalent sibling still exists under the same lock."""
+        name = _ref_name(scope, ref)
+        return await _run(lambda: self._delete_duplicate(scope, name, ref, version, host))
 
     async def merge(
         self,
         scope: MemoryScope,
         keep_ref: str,
         keep_version: str,
-        drop_ref: str,
-        drop_version: str,
+        others: tuple[tuple[str, str], ...],
         keep_draft: MemoryEntryDraft,
     ) -> MergeResult:
         keep_name = _ref_name(scope, keep_ref)
-        drop_name = _ref_name(scope, drop_ref)
-        if keep_name == drop_name:
-            raise MemoryInputRejected("memory_invalid_input", "An entry cannot be merged with itself.")
-        validate_draft(keep_draft, scope=scope.scope)
-        return await _run(
-            lambda: self._merge(scope, keep_name, keep_ref, keep_version, drop_name, drop_ref, drop_version, keep_draft)
-        )
-
-    async def consolidate(
-        self,
-        scope: MemoryScope,
-        keep_ref: str,
-        keep_version: str,
-        others: tuple[tuple[str, str], ...],
-        keep_draft: MemoryEntryDraft,
-        *,
-        updated: str | None = None,
-    ) -> ConsolidateResult:
-        names = [(_ref_name(scope, keep_ref), keep_ref, keep_version)]
+        names = [(keep_name, keep_ref, keep_version)]
         names.extend((_ref_name(scope, ref), ref, version) for ref, version in others)
         if not others or len({name for name, *_ in names}) != len(names):
             raise MemoryInputRejected("memory_invalid_input", "A consolidation needs distinct other entries.")
         validate_draft(keep_draft, scope=scope.scope)
-        if updated is not None and not (updated.endswith("Z") and is_zoned_timestamp(updated)):
-            raise MemoryInputRejected("memory_invalid_input", "updated must be a UTC timestamp ending in Z.")
-        return await _run(lambda: self._consolidate(scope, names, keep_draft, updated=updated))
+        return await _run(lambda: self._merge(scope, names, keep_draft))
 
-    async def archive(self, scope: MemoryScope, ref: str, version: str) -> None:
-        name = _ref_name(scope, ref)
-        await _run(lambda: self._archive(scope, name, ref, version))
+    async def unpin_conflict(self, targets: Sequence[tuple[MemoryScope, str, str]]) -> int:
+        """Validate all participants under their scope locks before changing a pin."""
+        return await _run(lambda: self._unpin_conflict(targets))
 
-    async def restore(self, scope: MemoryScope, ref: str) -> None:
-        name = _ref_name(scope, ref)
-        await _run(lambda: self._restore(scope, name, ref))
+    def _unpin_conflict(self, targets: Sequence[tuple[MemoryScope, str, str]]) -> int:
+        with scope_locks(self._root, tuple(scope for scope, _, _ in targets)):
+            updates = []
+            for scope, ref, version in targets:
+                directory = self._scope_dir(scope)
+                name = _ref_name(scope, ref)
+                registry = _strict_registry(directory)
+                if is_retired(registry, name) or is_hidden(registry, name):
+                    raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
+                path = directory / f"{name}{_ENTRY_SUFFIX}"
+                current = _read_stored(path, scope.scope, ref)
+                _check_version(ref, current.version, version)
+                if scope.scope == "project" and current.entry.pinned:
+                    updates.append((path, _encode(replace(current.entry, pinned=False, updated=_now()))))
+            self._confirm_commit()
+            for path, data in updates:
+                atomic_write_owner_only_bytes(path, data, create_parents=False)
+            return len(updates)
 
-    async def restore_and_update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
-        name = _ref_name(scope, ref)
-        validate_draft(draft, scope=scope.scope)
-        return await _run(lambda: self._restore_and_update(scope, name, ref, version, draft))
+    async def retire(self, scope: MemoryScope, ids: Sequence[str], sources: Sequence[DeletedSource] = ()) -> None:
+        """Register retirements without touching files; the migration uses this for withdrawn entries."""
+        await _run(lambda: self._retire(scope, tuple(ids), tuple(sources)))
+
+    async def sweep_retired(self, scope: MemoryScope) -> None:
+        """Retry removing files a committed retirement left behind, under the scope lock.
+
+        Maintenance calls this before it reads the store: a file whose id is
+        already retired is invisible to readers but still occupies the scope.
+        """
+        await _run(lambda: self._sweep_scope(scope))
 
     # -- transactions (run in a worker thread, under the scope's lock) ------
 
-    def _create(self, scope: MemoryScope, draft: MemoryEntryDraft) -> CreateResult:
+    def _create(
+        self,
+        scope: MemoryScope,
+        draft: MemoryEntryDraft,
+        other_scopes: tuple[MemoryScope, ...],
+        host: str,
+    ) -> CreateResult | None:
         directory = self._scope_dir(scope)
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+        with scope_locks(self._root, (scope, *other_scopes)):
+            registries = [_strict_registry(self._scope_dir(each)) for each in (scope, *other_scopes)]
+            _sweep_retired(directory, registries[0])
+            sources = [
+                source_key(source.text, host=source.host or host, session=source.session, item=source.item)
+                for source in draft.sources
+            ]
+            if any(source_is_retired(registry, source) for registry in registries for source in sources):
+                return None
             valid, _ = _scan(directory, scope.scope)
             key = payload_key(scope.scope, draft)
             for stored in valid:
                 if payload_key(scope.scope, stored.entry.draft()) == key:
-                    return CreateResult(
-                        ref=stored.entry.ref,
-                        version=stored.version,
-                        created=False,
-                        status=stored.entry.status,
-                        topic=stored.entry.topic,
-                    )
+                    return CreateResult(ref=stored.entry.ref, version=stored.version, created=False)
             if len(valid) >= MAX_ENTRIES_PER_SCOPE:
                 raise MemoryOperationError(
                     "memory_full",
                     f"The {scope.scope} memory is full ({MAX_ENTRIES_PER_SCOPE} entries); delete some first.",
                 )
-            entry_id = _unused_id(directory)
+            registry = registries[0]
+            entry_id = _unused_id(directory, registry)
             now = _now()
             entry = MemoryEntry(id=entry_id, scope=scope.scope, created=now, updated=now, **_draft_fields(draft))
             data = _encode(entry)
+            self._confirm_commit()
             atomic_write_owner_only_bytes(directory / f"{entry_id}{_ENTRY_SUFFIX}", data)
             self._describe_project(scope, directory)
-            return CreateResult(ref=entry.ref, version=_version(data), created=True, status=entry.status)
+            return CreateResult(ref=entry.ref, version=_version(data), created=True)
 
-    def _update(
-        self, scope: MemoryScope, name: str, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool
-    ) -> str:
+    def _update(self, scope: MemoryScope, name: str, ref: str, version: str, draft: MemoryEntryDraft) -> str:
         directory = self._scope_dir(scope)
         path = directory / f"{name}{_ENTRY_SUFFIX}"
         _require_directory(directory, ref)
         with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            registry = _strict_registry(directory)
+            _sweep_retired(directory, registry)
+            if is_retired(registry, name) or is_hidden(registry, name):
+                raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
             current = _read_stored(path, scope.scope, ref)
             _check_version(ref, current.version, version)
-            if draft.type != current.entry.type:
-                raise MemoryInputRejected("memory_invalid_input", "An entry's type cannot change.")
-            updated = current.entry.updated if keep_updated else _now()
-            entry = replace(current.entry, updated=updated, **_draft_fields(draft))
+            sources = with_retained_sources(current.entry.sources, draft.sources)
+            entry = replace(current.entry, updated=_now(), **_draft_fields(replace(draft, sources=sources)))
             data = _encode(entry)
+            self._confirm_commit()
             atomic_write_owner_only_bytes(path, data, create_parents=False)
             self._describe_project(scope, directory)
             return _version(data)
 
-    def _delete(self, scope: MemoryScope, name: str, ref: str, version: str) -> None:
+    def _update_guarded(
+        self,
+        scope: MemoryScope,
+        name: str,
+        ref: str,
+        version: str,
+        draft: MemoryEntryDraft,
+        other_scopes: tuple[MemoryScope, ...],
+        host: str,
+    ) -> str | None:
         directory = self._scope_dir(scope)
         path = directory / f"{name}{_ENTRY_SUFFIX}"
-        _require_directory(directory, ref)
-        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
-            # Quarantined files are deleted the same way, so only the bytes are read here.
-            data = _read_bytes(path, ref)
-            _check_version(ref, _version(data), version)
-            path.unlink()
-
-    def _archive(self, scope: MemoryScope, name: str, ref: str, version: str) -> None:
-        directory = self._scope_dir(scope)
-        path = directory / f"{name}{_ENTRY_SUFFIX}"
-        archive_dir = directory / _ARCHIVE_DIR
-        _require_directory(directory, ref)
-        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
-            data = _read_bytes(path, ref)
-            _check_version(ref, _version(data), version)
-            if archive_dir.is_symlink():
-                raise MemoryOperationError("memory_store_unavailable", "The memory archive is not a directory.")
-            archive_dir.mkdir(mode=0o700, exist_ok=True)
-            path.replace(archive_dir / f"{name}{_ENTRY_SUFFIX}")
-
-    def _restore(self, scope: MemoryScope, name: str, ref: str) -> None:
-        directory = self._scope_dir(scope)
-        archived = directory / _ARCHIVE_DIR / f"{name}{_ENTRY_SUFFIX}"
-        target = directory / f"{name}{_ENTRY_SUFFIX}"
-        _require_directory(directory, ref)
-        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
-            _read_bytes(archived, ref)
-            if target.exists():
-                raise MemoryOperationError("memory_store_unavailable", f"{ref} is already active.")
-            archived.replace(target)
-
-    def _restore_and_update(
-        self, scope: MemoryScope, name: str, ref: str, version: str, draft: MemoryEntryDraft
-    ) -> str:
-        directory = self._scope_dir(scope)
-        archived = directory / _ARCHIVE_DIR / f"{name}{_ENTRY_SUFFIX}"
-        target = directory / f"{name}{_ENTRY_SUFFIX}"
-        _require_directory(directory, ref)
-        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
-            current = _read_stored(archived, scope.scope, ref)
+        with scope_locks(self._root, (scope, *other_scopes)):
+            registries = [_strict_registry(self._scope_dir(each)) for each in (scope, *other_scopes)]
+            _sweep_retired(directory, registries[0])
+            registry = registries[0]
+            if is_retired(registry, name) or is_hidden(registry, name):
+                raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
+            current = _read_stored(path, scope.scope, ref)
             _check_version(ref, current.version, version)
-            if target.exists():
-                raise MemoryOperationError("memory_store_unavailable", f"{ref} is already active.")
-            if draft.type != current.entry.type:
-                raise MemoryInputRejected("memory_invalid_input", "An entry's type cannot change.")
-            entry = replace(current.entry, updated=_now(), **_draft_fields(draft))
+            sources = [
+                source_key(source.text, host=source.host or host, session=source.session, item=source.item)
+                for source in draft.sources
+                if source not in current.entry.sources
+            ]
+            if any(source_is_retired(registry, source) for registry in registries for source in sources):
+                return None
+            retained = with_retained_sources(current.entry.sources, draft.sources)
+            entry = replace(current.entry, updated=_now(), **_draft_fields(replace(draft, sources=retained)))
             data = _encode(entry)
-            # The archived bytes stay authoritative until the new content has
-            # been published. The secure writer removes its target on failure.
-            atomic_write_owner_only_bytes(target, data, create_parents=False)
-            try:
-                # A manual editor does not honor the advisory scope lock.
-                _check_version(ref, _version(_read_bytes(archived, ref)), version)
-                archived.unlink()
-            except FileNotFoundError:
-                pass  # A manual deletion already reached the committed end state.
-            except BaseException:
-                # Roll back within the same scope lock, before reporting failure.
-                target.unlink()
-                raise
+            self._confirm_commit()
+            atomic_write_owner_only_bytes(path, data, create_parents=False)
             self._describe_project(scope, directory)
             return _version(data)
 
-    def _merge(
-        self,
-        scope: MemoryScope,
-        keep_name: str,
-        keep_ref: str,
-        keep_version: str,
-        drop_name: str,
-        drop_ref: str,
-        drop_version: str,
-        keep_draft: MemoryEntryDraft,
-    ) -> MergeResult:
-        if keep_name == drop_name:
-            raise MemoryInputRejected("memory_invalid_input", "An entry cannot be merged with itself.")
+    def _delete(
+        self, scope: MemoryScope, name: str, ref: str, version: str, keep_copy: bool, host: str
+    ) -> StoredMemory:
         directory = self._scope_dir(scope)
-        keep_path = directory / f"{keep_name}{_ENTRY_SUFFIX}"
-        drop_path = directory / f"{drop_name}{_ENTRY_SUFFIX}"
-        _require_directory(directory, keep_ref)
+        path = directory / f"{name}{_ENTRY_SUFFIX}"
+        _require_directory(directory, ref)
         with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
-            kept = _read_stored(keep_path, scope.scope, keep_ref)
-            dropped = _read_stored(drop_path, scope.scope, drop_ref)
-            _check_version(keep_ref, kept.version, keep_version)
-            _check_version(drop_ref, dropped.version, drop_version)
-            if kept.entry.type != dropped.entry.type or keep_draft.type != kept.entry.type:
-                raise MemoryInputRejected("memory_invalid_input", "Merged entries must have the same type.")
-            if kept.entry.status is not None or dropped.entry.status is not None:
-                raise MemoryInputRejected("memory_invalid_input", "Withdrawn entries cannot be merged.")
-            keep_draft = replace(keep_draft, written_by=kept.entry.written_by)
-            entry = replace(kept.entry, updated=_now(), **_draft_fields(keep_draft))
-            data = _encode(entry)
-            atomic_write_owner_only_bytes(keep_path, data, create_parents=False)
-            self._describe_project(scope, directory)
-            version = _version(data)
+            registry = _strict_registry(directory)
+            if is_retired(registry, name) or is_hidden(registry, name):
+                raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
+            # A quarantined file is deleted the same way; only its bytes are needed.
+            data = _read_bytes(path, ref)
+            _check_version(ref, _version(data), version)
+            stored = _stored_or_none(data, path, scope.scope, ref)
+            sources = (
+                []
+                if stored is None
+                else [
+                    source_key(source.text, host=source.host or host, session=source.session, item=source.item)
+                    for source in stored.entry.sources
+                ]
+            )
+            updated_registry = with_retired(registry, (name,), sources)
+            validate_registry(updated_registry)
+            self._confirm_commit()
+            if keep_copy:
+                backup_to_trash(directory, name, data)
+            # The registry replacement is the commit point; file cleanup follows it.
+            self._confirm_commit()
+            write_registry(directory, updated_registry)
             try:
-                # A manual edit does not honor the advisory scope lock. Recheck
-                # the drop's bytes after publishing keep before deleting it.
-                _check_version(drop_ref, _version(_read_bytes(drop_path, drop_ref)), drop_version)
-                drop_path.unlink()
-            except FileNotFoundError:
-                return MergeResult(version, deleted=True)
-            except MemoryOperationError as error:
-                return MergeResult(version, deleted=error.kind == "memory_not_found")
+                _unlink(path)
             except OSError:
-                return MergeResult(version, deleted=False)
-            return MergeResult(version, deleted=True)
+                # The entry is already retired; a later write retries the cleanup.
+                logger.warning("A deleted memory file could not be removed; a later write retries it.", exc_info=True)
+            if keep_copy:
+                prune_trash(directory)
+            return (
+                stored
+                if stored is not None
+                else StoredMemory(
+                    entry=MemoryEntry(
+                        id=name,
+                        scope=scope.scope,
+                        pinned=False,
+                        title=ref,
+                        created="",
+                        updated="",
+                        written_by="user",
+                        body="",
+                    ),
+                    version=_version(data),
+                )
+            )
 
-    def _consolidate(
-        self,
-        scope: MemoryScope,
-        targets: list[tuple[str, str, str]],
-        keep_draft: MemoryEntryDraft,
-        *,
-        updated: str | None,
-    ) -> ConsolidateResult:
-        """Write the kept entry, then unlink the others, each rechecked against its bytes."""
+    def _delete_duplicate(self, scope: MemoryScope, name: str, ref: str, version: str, host: str) -> StoredMemory:
+        """Re-prove the equivalent sibling inside the same lock as the deletion."""
+        directory = self._scope_dir(scope)
+        path = directory / f"{name}{_ENTRY_SUFFIX}"
+        _require_directory(directory, ref)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            registry = _strict_registry(directory)
+            if is_retired(registry, name) or is_hidden(registry, name):
+                raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
+            data = _read_bytes(path, ref)
+            _check_version(ref, _version(data), version)
+            current = _stored_or_none(data, path, scope.scope, ref)
+            if current is None:
+                raise MemoryOperationError("memory_entry_invalid", f"{ref} cannot be read: it is not a memory entry.")
+            valid, _ = _scan(directory, scope.scope)
+            if not any(
+                stored.entry.ref != ref
+                and stored.entry.title == current.entry.title
+                and stored.entry.body == current.entry.body
+                and stored.entry.applies_when == current.entry.applies_when
+                for stored in valid
+            ):
+                raise MemoryInputRejected(
+                    "memory_invalid_input", "A duplicate deletion needs an equivalent sibling in this scope."
+                )
+            sources = [
+                source_key(source.text, host=source.host or host, session=source.session, item=source.item)
+                for source in current.entry.sources
+            ]
+            updated_registry = with_retired(registry, (name,), sources)
+            validate_registry(updated_registry)
+            self._confirm_commit()
+            backup_to_trash(directory, name, data)
+            self._confirm_commit()
+            write_registry(directory, updated_registry)
+            try:
+                _unlink(path)
+            except OSError:
+                logger.warning("A deleted memory file could not be removed; a later write retries it.", exc_info=True)
+            prune_trash(directory)
+            return current
+
+    def _merge(
+        self, scope: MemoryScope, targets: list[tuple[str, str, str]], keep_draft: MemoryEntryDraft
+    ) -> MergeResult:
         keep_name, keep_ref, keep_version = targets[0]
         directory = self._scope_dir(scope)
-        keep_path = directory / f"{keep_name}{_ENTRY_SUFFIX}"
         _require_directory(directory, keep_ref)
         with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
-            kept = _read_stored(keep_path, scope.scope, keep_ref)
+            registry = _strict_registry(directory)
+            kept_path = directory / f"{keep_name}{_ENTRY_SUFFIX}"
+            if is_retired(registry, keep_name) or is_hidden(registry, keep_name):
+                raise MemoryInputRejected("memory_not_found", f"No memory entry {keep_ref}.")
+            kept = _read_stored(kept_path, scope.scope, keep_ref)
             _check_version(keep_ref, kept.version, keep_version)
-            dropped: list[tuple[str, str, Path]] = []
-            original_updates = [kept.entry.updated]
+            dropped: list[tuple[str, str, Path, StoredMemory]] = []
+            # The union comes from the stored entries, never only from the request.
+            sources: list[UserQuote] = list(kept.entry.sources)
             for name, ref, version in targets[1:]:
                 path = directory / f"{name}{_ENTRY_SUFFIX}"
+                if is_retired(registry, name) or is_hidden(registry, name):
+                    raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.")
                 other = _read_stored(path, scope.scope, ref)
                 _check_version(ref, other.version, version)
-                if other.entry.type != kept.entry.type or keep_draft.type != kept.entry.type:
-                    raise MemoryInputRejected("memory_invalid_input", "Consolidated entries must have the same type.")
-                if other.entry.status is not None:
-                    raise MemoryInputRejected("memory_invalid_input", "Withdrawn entries cannot be consolidated.")
-                dropped.append((ref, version, path))
-                original_updates.append(other.entry.updated)
-            if kept.entry.status is not None:
-                raise MemoryInputRejected("memory_invalid_input", "Withdrawn entries cannot be consolidated.")
-            keep_draft = replace(keep_draft, written_by=kept.entry.written_by)
-            latest = updated if updated is not None else max(original_updates, key=datetime.fromisoformat)
-            entry = replace(kept.entry, updated=latest, **_draft_fields(keep_draft))
+                dropped.append((ref, name, path, other))
+                sources.extend(quote for quote in other.entry.sources if quote not in sources)
+            sources = list(with_retained_sources(tuple(sources), keep_draft.sources))
+            new_id = _unused_id(directory, registry)
+            entry = MemoryEntry(
+                id=new_id,
+                scope=scope.scope,
+                pinned=keep_draft.pinned,
+                title=keep_draft.title,
+                created=kept.entry.created,
+                updated=_now(),
+                written_by=keep_draft.written_by,
+                body=keep_draft.body,
+                applies_when=keep_draft.applies_when,
+                sources=tuple(sources),
+            )
             data = _encode(entry)
-            atomic_write_owner_only_bytes(keep_path, data, create_parents=False)
-            self._describe_project(scope, directory)
-            version = _version(data)
+            _verify_encoded(entry, data)
+            staged = replace(registry, hidden=registry.hidden | {new_id})
+            published = with_retired(registry, tuple(name for name, _, _ in targets), ())
+            validate_registry(staged)
+            validate_registry(published)
+            self._confirm_commit()
+            write_registry(directory, staged)
+            atomic_write_owner_only_bytes(directory / f"{new_id}{_ENTRY_SUFFIX}", data, create_parents=False)
+            backup_to_trash(directory, keep_name, _read_bounded(kept_path))
+            for _, name, path, _ in dropped:
+                backup_to_trash(directory, name, _read_bounded(path))
+            write_registry(directory, published)
             deleted: list[str] = []
             remaining: list[str] = []
-            for ref, expected, path in dropped:
+            for ref, path in [(keep_ref, kept_path), *((ref, path) for ref, _, path, _ in dropped)]:
                 try:
-                    # A manual edit does not honor the advisory scope lock. Recheck
-                    # each victim's bytes after publishing keep before deleting it.
-                    _check_version(ref, _version(_read_bytes(path, ref)), expected)
-                    path.unlink()
-                except FileNotFoundError:
-                    deleted.append(ref)
-                except MemoryOperationError as error:
-                    # An entry already gone is the intended end state of this consolidation.
-                    (deleted if error.kind == "memory_not_found" else remaining).append(ref)
+                    _unlink(path)
                 except OSError:
                     remaining.append(ref)
                 else:
-                    deleted.append(ref)
-            return ConsolidateResult(version, tuple(deleted), tuple(remaining))
+                    if ref != keep_ref:
+                        deleted.append(ref)
+            prune_trash(directory)
+            return MergeResult(entry.ref, _version(data), tuple(deleted), tuple(remaining))
+
+    def _retire(self, scope: MemoryScope, ids: tuple[str, ...], sources: tuple[DeletedSource, ...]) -> None:
+        directory = self._scope_dir(scope)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            registry = _strict_registry(directory)
+            updated_registry = with_retired(registry, ids, sources)
+            validate_registry(updated_registry)
+            write_registry(directory, updated_registry)
+            _sweep_retired(directory, updated_registry)
+
+    def _sweep_scope(self, scope: MemoryScope) -> None:
+        directory = self._scope_dir(scope)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with FileLock(directory / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
+            _sweep_retired(directory, _strict_registry(directory))
 
     def _describe_project(self, scope: MemoryScope, directory: Path) -> None:
         """Record where the project lives the first time it gets an entry; an existing record is kept."""
@@ -531,7 +643,7 @@ async def _run[T](work: Callable[[], T]) -> T:
         raise
     except TimeoutError as exc:  # before OSError: it is one
         raise MemoryOperationError(
-            "memory_store_unavailable", "Another process is writing to the memory store; try again."
+            "memory_store_busy", "Another process is writing to the memory store; try again."
         ) from exc
     except OSError as exc:
         raise MemoryOperationError(
@@ -544,29 +656,81 @@ async def _run[T](work: Callable[[], T]) -> T:
 # ---------------------------------------------------------------------------
 
 
-def _scan(
-    directory: Path, scope: ScopeName, *, archived: bool = False
-) -> tuple[list[StoredMemory], list[UnreadableMemory]]:
+def _scan(directory: Path, scope: ScopeName) -> tuple[list[StoredMemory], list[UnreadableMemory]]:
+    for _ in range(8):
+        before = read_registry(directory, strict=True)
+        result = _scan_snapshot(directory, scope)
+        if before == read_registry(directory, strict=True):
+            return result
+    raise MemoryOperationError("memory_store_busy", "The memory scope changed during the read; try again.")
+
+
+def _scan_snapshot(directory: Path, scope: ScopeName) -> tuple[list[StoredMemory], list[UnreadableMemory]]:
+    """One point-in-time view: the directory snapshot first, the registry it must be reconciled with second.
+
+    A writer replaces the registry atomically after it has committed, so a
+    registry read that follows the snapshot cannot miss a retirement the
+    snapshot still showed. A file that vanished between the two is simply not
+    part of this view, not an unreadable entry.
+    """
     if not directory.is_dir():
         return [], []
+    try:
+        snapshot = sorted(directory.iterdir())
+    except FileNotFoundError:
+        return [], []
+    # A registry that cannot be parsed stops the read: serving its files would
+    # offer entries the user already retired.
+    registry = read_registry(directory, strict=True)
     valid: list[StoredMemory] = []
     invalid: list[UnreadableMemory] = []
-    for path in sorted(directory.iterdir()):
-        # Dot files are locks and in-flight atomic writes, never entries.
+    for path in snapshot:
+        # Dot files are locks, the registry and in-flight atomic writes, never entries.
         if path.name.startswith(".") or not path.name.endswith(_ENTRY_SUFFIX) or not path.is_file():
             continue
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            continue  # deleted while scanning
         name = path.name.removesuffix(_ENTRY_SUFFIX)
+        if is_retired(registry, name) or is_hidden(registry, name):
+            continue
+        try:
+            data = _read_bounded(path)
+        except FileNotFoundError:
+            # Removed after the snapshot: a concurrent deletion, not a damaged file.
+            continue
+        except OSError, ValueError:
+            # A damaged or unreadable file is skipped, never moved: the user may still want it.
+            invalid.append(
+                UnreadableMemory(ref=format_ref(scope, name), version="", reason="the file could not be read")
+            )
+            continue
         try:
             entry = parse_entry(data, scope=scope, name=name)
         except _Unreadable as exc:
             invalid.append(UnreadableMemory(ref=format_ref(scope, name), version=_version(data), reason=str(exc)))
             continue
-        valid.append(StoredMemory(entry=entry, version=_version(data), archived=archived))
+        valid.append(StoredMemory(entry=entry, version=_version(data)))
+    if invalid:
+        logger.warning("Skipped %d unreadable memory file(s) in scope %s.", len(invalid), scope)
     return valid, invalid
+
+
+def _sweep_retired(directory: Path, registry: DeletedRegistry) -> None:
+    """Retry removing files whose ids are already retired; the caller holds the scope lock.
+
+    A deletion commits by replacing the registry before it unlinks the file, so
+    a failure here only leaves an invisible file. The next write or maintenance
+    pass tries again.
+    """
+    for name in sorted(registry.ids):
+        try:
+            _unlink(directory / f"{name}{_ENTRY_SUFFIX}")
+        except OSError:
+            logger.warning("A retired memory file could not be removed; a later write retries it.", exc_info=True)
+
+
+def _strict_registry(directory: Path) -> DeletedRegistry:
+    """A writer's view of the registry: damage stops every write in the scope."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return read_registry(directory, strict=True)
 
 
 def _require_directory(directory: Path, ref: str) -> None:
@@ -578,21 +742,35 @@ def _require_directory(directory: Path, ref: str) -> None:
         raise MemoryOperationError("memory_store_unavailable", "The memory store could not be read or written.")
 
 
-def _read_bytes(path: Path, ref: str, *, limit: int | None = None) -> bytes:
+def _read_bounded(path: Path) -> bytes:
+    """Read one entry file, refusing anything over the entry ceiling before parsing it."""
+    return read_owner_verified_bounded(path, max_bytes=MAX_ENTRY_BYTES)
+
+
+def _read_bytes(path: Path, ref: str) -> bytes:
     try:
-        if limit is None:
-            return path.read_bytes()
-        with secure_open_regular_binary(path) as handle:
-            data = handle.read(limit + 1)
-        if len(data) > limit:
-            raise MemoryOperationError("memory_entry_invalid", f"{ref} is over {limit // 1024} KiB.")
-        return data
+        return _read_bounded(path)
     except FileNotFoundError as exc:
         raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.") from exc
+    except ValueError as exc:
+        raise MemoryOperationError("memory_entry_invalid", f"{ref} is over {MAX_ENTRY_BYTES // 1024} KiB.") from exc
+
+
+def _stored_or_none(data: bytes, path: Path, scope: ScopeName, ref: str) -> StoredMemory | None:
+    try:
+        entry = parse_entry(data, scope=scope, name=path.name.removesuffix(_ENTRY_SUFFIX))
+    except _Unreadable:
+        return None
+    return StoredMemory(entry=entry, version=_version(data))
 
 
 def _read_stored(path: Path, scope: ScopeName, ref: str) -> StoredMemory:
-    data = _read_bytes(path, ref)
+    try:
+        data = _read_bounded(path)
+    except FileNotFoundError as exc:
+        raise MemoryInputRejected("memory_not_found", f"No memory entry {ref}.") from exc
+    except ValueError as exc:
+        raise MemoryOperationError("memory_entry_invalid", f"{ref} is over {MAX_ENTRY_BYTES // 1024} KiB.") from exc
     try:
         entry = parse_entry(data, scope=scope, name=path.name.removesuffix(_ENTRY_SUFFIX))
     except _Unreadable as exc:
@@ -600,10 +778,54 @@ def _read_stored(path: Path, scope: ScopeName, ref: str) -> StoredMemory:
     return StoredMemory(entry=entry, version=_version(data))
 
 
+def read_entry(path: Path, *, scope: ScopeName, name: str) -> MemoryEntry:
+    """Read one file back through the same schema-2 parser the store uses."""
+    try:
+        data = read_owner_verified_bounded(path, max_bytes=MAX_ENTRY_BYTES)
+    except OSError as exc:
+        raise MemoryOperationError("memory_store_unavailable", "The memory entry could not be read back.") from exc
+    except ValueError as exc:
+        raise MemoryOperationError(
+            "memory_entry_invalid", f"The memory entry is over {MAX_ENTRY_BYTES // 1024} KiB."
+        ) from exc
+    try:
+        return parse_entry(data, scope=scope, name=name)
+    except _Unreadable as exc:
+        raise MemoryOperationError("memory_entry_invalid", f"The memory entry cannot be read: {exc}.") from exc
+
+
+def _verify_encoded(entry: MemoryEntry, data: bytes) -> None:
+    """A new entry must parse back to exactly the same content before it is published."""
+    try:
+        parsed = parse_entry(data, scope=entry.scope, name=entry.id)
+    except _Unreadable as exc:
+        raise MemoryOperationError(
+            "memory_entry_invalid", f"The consolidated entry cannot be read back: {exc}."
+        ) from exc
+    same = (
+        parsed.id == entry.id
+        and parsed.scope == entry.scope
+        and parsed.pinned == entry.pinned
+        and parsed.title == entry.title
+        and parsed.applies_when == entry.applies_when
+        and parsed.body == entry.body
+        and parsed.written_by == entry.written_by
+        and parsed.sources == entry.sources
+    )
+    if not same:
+        raise MemoryOperationError("memory_entry_invalid", "The consolidated entry changed when read back.")
+
+
+def _unlink(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+
+
 def _project_root(path: Path) -> str | None:
     """The root recorded in ``project.json``; a missing or damaged record only loses the display."""
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        data = read_owner_verified_bounded(path, max_bytes=64 * 1024)
+        record = json.loads(data.decode("utf-8"))
     except OSError, ValueError:
         return None
     root = record.get("root") if isinstance(record, dict) else None
@@ -644,14 +866,14 @@ def _version(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def _unused_id(directory: Path) -> str:
-    # A quarantined file keeps its name, so a new id must avoid every existing file, valid or not.
-    archived = directory / _ARCHIVE_DIR
+def _unused_id(directory: Path, registry: DeletedRegistry) -> str:
+    # A quarantined file keeps its name; retired and unpublished ids stay unavailable.
     while True:
         candidate = secrets.token_hex(6)
         if (
             not (directory / f"{candidate}{_ENTRY_SUFFIX}").exists()
-            and not (archived / f"{candidate}{_ENTRY_SUFFIX}").exists()
+            and not is_retired(registry, candidate)
+            and not is_hidden(registry, candidate)
         ):
             return candidate
 
@@ -662,18 +884,12 @@ def _now() -> str:
 
 def _draft_fields(draft: MemoryEntryDraft) -> dict[str, Any]:
     return {
-        "type": draft.type,
         "title": draft.title,
         "body": draft.body,
         "written_by": draft.written_by,
         "applies_when": draft.applies_when,
-        "quotes": draft.quotes,
-        "context": draft.context,
-        "evidence": draft.evidence,
-        "status": draft.status,
-        "status_basis": draft.status_basis,
-        "merged_from": draft.merged_from,
-        "topic": draft.topic,
+        "sources": draft.sources,
+        "pinned": draft.pinned,
     }
 
 
@@ -695,20 +911,10 @@ def _normalize(text: str) -> str:
 def _search_text(entry: MemoryEntry) -> str:
     parts = [
         entry.title,
-        entry.topic or "",
         entry.applies_when or "",
         entry.body,
-        *(quote.text for quote in entry.quotes),
+        *(source.text for source in entry.sources),
     ]
-    if entry.context is not None:
-        parts.append(entry.context.text)
-    for item in entry.evidence:
-        if isinstance(item, ToolResultEvidence | UserReportEvidence):
-            parts.append(item.excerpt)
-        elif isinstance(item, FileEvidence):
-            parts.append(item.path)
-        elif isinstance(item, ReferenceEvidence):
-            parts.append(item.ref)
     return _normalize("\n".join(parts))
 
 
@@ -749,25 +955,15 @@ def serialize_entry(entry: MemoryEntry) -> str:
     front = {
         "schema": SCHEMA_VERSION,
         "id": entry.id,
-        "type": entry.type,
         "scope": entry.scope,
+        "pinned": entry.pinned,
         "title": entry.title,
         "applies_when": entry.applies_when,
         "created": entry.created,
         "updated": entry.updated,
         "written_by": entry.written_by,
-        "quotes": [_quote_record(quote) for quote in entry.quotes],
-        "context": None if entry.context is None else _context_record(entry.context),
-        "evidence": [_evidence_record(item) for item in entry.evidence],
+        "sources": [_source_record(source) for source in entry.sources],
     }
-    if entry.status is not None:
-        front["status"] = entry.status
-    if entry.status_basis is not None:
-        front["status_basis"] = _quote_record(entry.status_basis)
-    if entry.merged_from:
-        front["merged_from"] = list(entry.merged_from)
-    if entry.topic is not None:
-        front["topic"] = entry.topic
     header = yaml.dump(front, Dumper=_EntryDumper, allow_unicode=True, sort_keys=False, width=4096)
     return f"---\n{header}---\n{entry.body}\n"
 
@@ -801,32 +997,8 @@ def _optional(record: dict[str, Any], **fields: Any) -> dict[str, Any]:
     return record
 
 
-def _quote_record(quote: Quote) -> dict[str, Any]:
-    return _optional({"text": quote.text, "via": quote.via, "session": quote.session}, at=quote.at, item=quote.item)
-
-
-def _context_record(context: Context) -> dict[str, Any]:
-    return _optional({"text": context.text, "session": context.session}, at=context.at, item=context.item)
-
-
-def _evidence_record(item: Evidence) -> dict[str, Any]:
-    if isinstance(item, ToolResultEvidence):
-        return _optional(
-            {"kind": item.kind, "tool": item.tool, "args": item.args, "excerpt": item.excerpt, "session": item.session},
-            at=item.at,
-            item=item.item,
-        )
-    if isinstance(item, FileEvidence):
-        return {
-            "kind": item.kind,
-            "project": item.project,
-            "path": item.path,
-            "sha256": item.sha256,
-            "bytes": item.bytes,
-        }
-    if isinstance(item, ReferenceEvidence):
-        return _optional({"kind": item.kind, "ref": item.ref}, note=item.note)
-    return _optional({"kind": item.kind, "excerpt": item.excerpt, "session": item.session}, at=item.at, item=item.item)
+def _source_record(source: UserQuote) -> dict[str, Any]:
+    return _optional({"text": source.text, "session": source.session}, item=source.item, at=source.at, host=source.host)
 
 
 def parse_entry(data: bytes, *, scope: ScopeName, name: str) -> MemoryEntry:
@@ -853,7 +1025,7 @@ def parse_entry(data: bytes, *, scope: ScopeName, name: str) -> MemoryEntry:
         end = len(text) - 4
     try:
         front = yaml.safe_load(text[4 : end + 1])
-    except (yaml.YAMLError, ValueError) as exc:
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
         # PyYAML raises ValueError for a timestamp-shaped value that is no real date (month 13).
         raise _Unreadable("the frontmatter is not valid YAML") from exc
     # The writer ends the file with one newline after the body; anything before it is the body's own.
@@ -882,31 +1054,23 @@ def _entry_from_front(front: dict[Any, Any], body: str, *, scope: ScopeName, nam
     stored_scope = front.get("scope")
     if stored_scope not in SCOPE_NAMES or stored_scope != scope:
         raise _Unreadable(f"its scope is not {scope}")
-    entry_type = _choice(front, "type", MEMORY_TYPES)
+    pinned = front.get("pinned")
+    if not isinstance(pinned, bool):
+        raise _Unreadable("pinned must be true or false")
+    if pinned and scope != "project":
+        raise _Unreadable("only a project entry can be pinned")
     written_by = _choice(front, "written_by", WRITERS)
-    quotes = _list(front, "quotes")
-    evidence = _list(front, "evidence")
-    context = front.get("context")
-    status_basis = front.get("status_basis")
-    if context is not None and not isinstance(context, dict):
-        raise _Unreadable("context must be a set of fields or null")
     return MemoryEntry(
         id=name,
         scope=scope,
+        pinned=pinned,
+        title=_text(front, "title"),
         created=_timestamp(front, "created"),
         updated=_timestamp(front, "updated"),
-        type=entry_type,
-        title=_text(front, "title"),
-        body=body,
         written_by=written_by,
+        body=body,
         applies_when=_text(front, "applies_when", optional=True),
-        quotes=tuple(_quote(record, index) for index, record in enumerate(quotes)),
-        context=None if context is None else _context(context),
-        evidence=tuple(_evidence(record, index) for index, record in enumerate(evidence)),
-        status=_text(front, "status", optional=True),
-        status_basis=None if status_basis is None else _source_quote(status_basis, "status_basis"),
-        merged_from=tuple(_list(front, "merged_from")),
-        topic=_text(front, "topic", optional=True),
+        sources=tuple(_source(record, index) for index, record in enumerate(_list(front, "sources"))),
     )
 
 
@@ -922,76 +1086,16 @@ def _fields(record: Any, name: str, allowed: set[str], required: set[str]) -> di
     return record
 
 
-def _quote(record: Any, index: int) -> Quote:
-    return _source_quote(record, f"quotes[{index}]")
-
-
-def _source_quote(record: Any, name: str) -> Quote:
-    fields = _fields(record, name, {"text", "via", "session", "at", "item"}, {"text", "via"})
-    via = fields["via"]
-    if via not in QUOTE_VIAS:
-        raise _Unreadable(f"{name}.via must be one of {', '.join(QUOTE_VIAS)}")
-    return Quote(
+def _source(record: Any, index: int) -> UserQuote:
+    name = f"sources[{index}]"
+    fields = _fields(record, name, {"text", "session", "item", "at", "host"}, {"text", "session"})
+    return UserQuote(
         text=_text(fields, "text", name=name),
-        via=via,
-        session=_text(fields, "session", optional=True, name=name),
-        at=_optional_timestamp(fields, "at", name),
+        session=_text(fields, "session", name=name),
         item=_text(fields, "item", optional=True, name=name),
+        at=_optional_timestamp(fields, "at", name),
+        host=_text(fields, "host", optional=True, name=name),
     )
-
-
-def _context(record: dict[Any, Any]) -> Context:
-    fields = _fields(record, "context", {"text", "session", "at", "item"}, {"text"})
-    return Context(
-        text=_text(fields, "text", name="context"),
-        session=_text(fields, "session", optional=True, name="context"),
-        at=_optional_timestamp(fields, "at", "context"),
-        item=_text(fields, "item", optional=True, name="context"),
-    )
-
-
-def _evidence(record: Any, index: int) -> Evidence:
-    name = f"evidence[{index}]"
-    if not isinstance(record, dict):
-        raise _Unreadable(f"{name} must be a set of fields")
-    kind = record.get("kind")
-    if kind == "tool_result":
-        fields = _fields(
-            record, name, {"kind", "tool", "args", "excerpt", "session", "at", "item"}, {"tool", "args", "excerpt"}
-        )
-        return ToolResultEvidence(
-            tool=_text(fields, "tool", name=name),
-            args=_text(fields, "args", name=name),
-            excerpt=_text(fields, "excerpt", name=name),
-            session=_text(fields, "session", optional=True, name=name),
-            at=_optional_timestamp(fields, "at", name),
-            item=_text(fields, "item", optional=True, name=name),
-        )
-    if kind == "file":
-        fields = _fields(record, name, {"kind", "project", "path", "sha256", "bytes"}, {"project", "path", "bytes"})
-        size = fields["bytes"]
-        if not isinstance(size, int) or isinstance(size, bool):
-            raise _Unreadable(f"{name}.bytes must be a number")
-        return FileEvidence(
-            project=_text(fields, "project", name=name),
-            path=_text(fields, "path", name=name),
-            sha256=_text(fields, "sha256", optional=True, name=name),
-            bytes=size,
-        )
-    if kind == "reference":
-        fields = _fields(record, name, {"kind", "ref", "note"}, {"ref"})
-        return ReferenceEvidence(
-            ref=_text(fields, "ref", name=name), note=_text(fields, "note", optional=True, name=name)
-        )
-    if kind == "user_report":
-        fields = _fields(record, name, {"kind", "excerpt", "session", "at", "item"}, {"excerpt"})
-        return UserReportEvidence(
-            excerpt=_text(fields, "excerpt", name=name),
-            session=_text(fields, "session", optional=True, name=name),
-            at=_optional_timestamp(fields, "at", name),
-            item=_text(fields, "item", optional=True, name=name),
-        )
-    raise _Unreadable(f"{name}.kind must be tool_result, file, reference or user_report")
 
 
 def _list(front: dict[Any, Any], key: str) -> list[Any]:

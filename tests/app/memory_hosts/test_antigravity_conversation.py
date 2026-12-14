@@ -16,7 +16,6 @@ from chrys.app.memory_hosts.antigravity.registry import CallTicket, canonical_ar
 from chrys.app.memory_hosts.context import ANTIGRAVITY_SOURCE_UNAVAILABLE
 from chrys.app.memory_hosts.host_process import HostKey
 from chrys.service.memory.storage.store import MemoryOperationError
-from chrys.service.memory.verification import SourceVerificationError, ToolResultClaim, verify_evidence
 
 SESSION = "11111111-1111-4111-8111-111111111111"
 SERVER = "chrys-memory_memory"
@@ -350,56 +349,6 @@ def test_host_records_and_errored_planners_are_never_sources(transcript: Transcr
     view = build_conversation(ticket(transcript.path, transcript.artifacts, 8, tool="memory_save"))
     assert [message.kind for message in view.messages] == ["user", "assistant", "user"]
     assert view.messages[-1].fragments == ("\nSecond words.\n",)
-
-
-async def test_call_tool_results_carry_the_real_tool_and_arguments_and_memory_reads_are_not_evidence(
-    transcript: Transcript,
-) -> None:
-    read_arguments = {"ref": "global:123456789abc"}
-    write_rows(
-        transcript.path,
-        [
-            user(0, "Read the formatter memory."),
-            planner(1, (call(arguments=read_arguments),)),
-            generic(2, "Saved rule text."),
-            planner(3, content="Done reading."),
-            planner(4, (call(tool="memory_save", arguments={"type": "intent"}),)),
-        ],
-    )
-    view = build_conversation(
-        ticket(transcript.path, transcript.artifacts, 5, tool="memory_save", arguments={"type": "intent"})
-    )
-    assert [message.kind for message in view.messages] == ["user", "tool_result", "assistant"]
-    result = view.messages[1]
-    assert result.attributes == (("tool", "memory_read"), ("args", '{"ref":"global:123456789abc"}'))
-    with pytest.raises(SourceVerificationError):
-        await verify_evidence(
-            [ToolResultClaim("Saved rule text.", session=SESSION)],
-            view,
-            project=None,
-            project_root=transcript.artifacts,
-        )
-
-
-async def test_a_plain_tool_result_is_quotable_evidence_with_its_tool_attributes(transcript: Transcript) -> None:
-    write_rows(
-        transcript.path,
-        [
-            user(0, "Read the file."),
-            planner(1, (call(name="read_file", arguments={"Path": "notes.txt"}),)),
-            generic(2, "Formatter is configured here."),
-            planner(3, (call(tool="memory_save", arguments={}),)),
-        ],
-    )
-    view = build_conversation(ticket(transcript.path, transcript.artifacts, 4, tool="memory_save"))
-    assert view.messages[1].attributes == (("tool", "read_file"), ("args", '{"Path":"notes.txt"}'))
-    verified = await verify_evidence(
-        [ToolResultClaim("Formatter is configured here.", session=SESSION)],
-        view,
-        project=None,
-        project_root=transcript.artifacts,
-    )
-    assert verified[0].tool == "read_file"
 
 
 def test_oversized_lines_and_segments_fail_closed(transcript: Transcript, monkeypatch: pytest.MonkeyPatch) -> None:

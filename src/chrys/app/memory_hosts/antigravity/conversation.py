@@ -16,12 +16,14 @@ from typing import BinaryIO, Protocol, cast
 
 from chrys.app.memory_hosts.context import ANTIGRAVITY_SOURCE_UNAVAILABLE
 from chrys.foundation.platform.files import secure_open_regular_binary
-from chrys.service.memory.storage.store import MAX_ARGS, MemoryOperationError
+from chrys.service.memory.storage.store import MemoryOperationError
 from chrys.service.memory.verification import ConversationView, SourceMessage
 
 from .registry import CallTicket, canonical_args_digest
 
 MAX_LINE_BYTES = 16 * 1024 * 1024
+# Displayed call arguments are bounded: they describe a step, not carry its payload.
+MAX_ARGS = 400
 MAX_SEGMENT_BYTES = 128 * 1024 * 1024
 # PreToolUse precedes tools/call, but the planner record that holds the call may
 # still be appending; an absent anchor is waited for, a wrong one never is.

@@ -631,6 +631,7 @@
         ["awaitable", "await prepared.own_or_release(client.aclose)", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_TOOLS, 'Loading built-in tools', status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
         ["wrapper", "await import_off_loop(*tool_packs.IMPLEMENTATION_MODULES)", "unresolved", "chrys.foundation.util.imports.import_off_loop"],
+        ["wrapper", "await bind_native_memory(workspace.primary_cwd, settings.memory_root_dir, session_id)", "unresolved", "chrys.service.tools.builtins.memory.bind_native_memory"],
         ["awaitable", "await tool_packs.assemble_tools(tool_build)", "unresolved"],
         ["awaitable", "await bus.publish(warning)", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_TOOLS, 'Built-in tools loaded', current=builtin_tool_count, total=builtin_tool_count, status=AGENT_LOAD_STATUS_DONE)", "unresolved"],
@@ -678,7 +679,7 @@
         ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, coordinator.close)", "unresolved"]
       ],
       "build_agent": [
-        ["awaitable", "await build_agent_fn(profile=profile, settings=staged.loaded.settings, model_registry=model_registry, workspace=staged.workspace, session_id=session.session_id, bus=bus, agent_registry=agent_registry, injection=injection, batch_counter=batch_counter, on_intermediate=_on_intermediate, on_usage=usage_publisher.publish_usage, on_sub_agent_usage=usage_publisher.accumulate_invocation_usage, on_side_call_usage=usage_publisher.accumulate_side_call_usage, drain_parent_usage_publishes=usage_publisher.drain, on_compaction=usage_publisher.publish_compaction, on_pre_compact=fire_pre_compact, on_compress=usage_publisher.publish_compress, on_load_progress=publish_load_progress, mutation_tracker=mutation_tracker, mutation_coordinator=staged.mutation_coordinator, todo_tracker=todo_tracker, file_change_provider=workspace_change_tracker.take_pending_notice, approval_mode=session.approval_mode, approval_judge=approval_judge, session_dir=session_dir, mcp_cache=mcp_cache, hook_manager=staged.hook_manager, spill_quota=session.spill_quota, background_tasks=session.background_tasks, persist_recovery_now=checkpoints.persist_now, turn_context=turn_context, allow_user_interaction=allow_user_interaction, shows_answer_text=session.surface is not SessionSurface.CLI, sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP), pause_failed_sub_agents=session.pause_failed_sub_agents)", "unresolved"],
+        ["awaitable", "await build_agent_fn(profile=profile, settings=staged.loaded.settings, model_registry=model_registry, workspace=staged.workspace, session_id=session.session_id, bus=bus, agent_registry=agent_registry, injection=injection, batch_counter=batch_counter, on_intermediate=_on_intermediate, on_usage=usage_publisher.publish_usage, on_sub_agent_usage=usage_publisher.accumulate_invocation_usage, on_side_call_usage=usage_publisher.accumulate_side_call_usage, drain_parent_usage_publishes=usage_publisher.drain, on_compaction=usage_publisher.publish_compaction, on_pre_compact=fire_pre_compact, on_compress=usage_publisher.publish_compress, on_load_progress=publish_load_progress, mutation_tracker=mutation_tracker, mutation_coordinator=staged.mutation_coordinator, todo_tracker=todo_tracker, file_change_provider=workspace_change_tracker.take_pending_notice, approval_mode=session.approval_mode, approval_judge=approval_judge, session_dir=session_dir, mcp_cache=mcp_cache, hook_manager=staged.hook_manager, spill_quota=session.spill_quota, background_tasks=session.background_tasks, persist_recovery_now=checkpoints.persist_now, turn_context=turn_context, tui_memory=session.surface is SessionSurface.TUI, allow_user_interaction=allow_user_interaction, shows_answer_text=session.surface is not SessionSurface.CLI, sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP), pause_failed_sub_agents=session.pause_failed_sub_agents)", "unresolved"],
         ["wrapper", "await _close_coordinator(staged.mutation_coordinator, reason='failed build')", "unresolved", "chrys.orchestration.engine.build.construction._close_coordinator"],
         ["wrapper", "await rollback_resources(result.prepared)", "unresolved", "chrys.orchestration.invoker.resources.rollback_resources"]
       ],
@@ -1309,7 +1310,7 @@
         ["awaitable", "await self._trajectory_recorder.turn_finished(end_reason=end_reason)", "unresolved"]
       ],
       "TurnFinalizer._save_and_drain_hooks": [
-        ["awaitable", "await self._writer.save_current_session()", "unresolved"],
+        ["awaitable", "await self._writer.save_current_session(memory_turn=not failed)", "unresolved"],
         ["wrapper", "await self._record_trajectory_after_save()", "unresolved", "chrys.orchestration.engine.run.finalizer.TurnFinalizer._record_trajectory_after_save"],
         ["awaitable", "await self._hooks.fire_after_turn(failed=failed)", "unresolved"],
         ["awaitable", "await self._session.hook_manager.drain_turn()", "unresolved"]
@@ -1978,6 +1979,7 @@
       "SessionWriter.save_current_session": [
         ["wrapper", "await self.flush()", "unresolved", "chrys.orchestration.engine.state.session_writer.SessionWriter.flush"],
         ["awaitable", "await self._persistence.save_session(identity.session_id, self._current.loaded.bindings.backend.history_state, **identity.metadata, service_session_id=service_session_id, raise_on_error=raise_on_error)", "unresolved"],
+        ["awaitable", "await self._on_memory_turn_saved(recorded_turn)", "unresolved"],
         ["awaitable", "await self._persistence.recovery_session_wins(self._session.session_id)", "unresolved"]
       ]
     },
@@ -4081,6 +4083,7 @@
         ["awaitable", "await call_next()", "unresolved"]
       ],
       "SystemReminderMiddleware.refresh_extension_context": [
+        ["awaitable", "await self._memory_catalog_provider()", "unresolved"],
         ["awaitable", "await self._sources.extension_context.collect(prompt)", "unresolved"]
       ]
     },
@@ -5052,102 +5055,44 @@
         ["wrapper", "await run_spill_finalizer(_truncate_mcp_list_result, result, texts, budget, spill_dir)", "unresolved", "chrys.service.tools.spill.run_spill_finalizer"]
       ]
     },
-    "chrys.service.memory.extraction": {
-      "ProjectRunLock.release": [
-        ["thread_pool", "await asyncio.to_thread(self._lock.release)", "unresolved"]
-      ],
-      "ProjectRunLock.try_acquire": [
-        ["thread_pool", "await asyncio.to_thread(self._acquire)", "unresolved"]
-      ],
-      "WatermarkStore.limited": [
-        ["thread_pool", "await asyncio.to_thread(self._finalize, ticket, reason)", "unresolved"]
-      ],
-      "WatermarkStore.load": [
-        ["thread_pool", "await asyncio.to_thread(self._read)", "unresolved"]
-      ],
-      "WatermarkStore.prepare": [
-        ["thread_pool", "await asyncio.to_thread(self._prepare, project.project_id, tuple(sources))", "unresolved"]
-      ],
-      "WatermarkStore.succeed": [
-        ["thread_pool", "await asyncio.to_thread(self._finalize, ticket, None)", "unresolved"]
-      ]
-    },
     "chrys.service.memory.operations": {
       "MemoryReader.catalog": [
-        ["awaitable", "await self._store.catalog(self._project)", "unresolved"],
+        ["awaitable", "await self._store.catalog(project)", "unresolved"],
         ["awaitable", "await self._store.catalog(GLOBAL_SCOPE)", "unresolved"]
       ],
       "MemoryReader.read": [
-        ["queue", "await self._store.get(scope, ref)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(check_basis, stored.entry.evidence, self._project, self._project_root)", "unresolved"]
+        ["queue", "await self._store.get(scope, ref)", "unresolved"]
       ],
       "MemoryReader.search": [
-        ["awaitable", "await self._store.search(target, query, cursor, with_global=True)", "unresolved"],
-        ["awaitable", "await self._store.search(_require_project(self._project), query, cursor)", "unresolved"],
-        ["awaitable", "await self._store.search(GLOBAL_SCOPE, query, cursor)", "unresolved"]
+        ["awaitable", "await self._store.search(permitted, query, cursor)", "unresolved"]
       ],
-      "MemoryWriter._append_change": [
-        ["awaitable", "await self._change_log.append(change)", "unresolved"]
-      ],
-      "MemoryWriter._draft": [
-        ["wrapper", "await verify_evidence(request.evidence, view, stored=old_evidence, project=self._project, project_root=self._project_root, view_first=restoring, occurrences=occurrences)", "unresolved", "chrys.service.memory.verification.verify_evidence"]
-      ],
-      "MemoryWriter.forget": [
-        ["queue", "await self._store.get(scope, ref)", "unresolved"],
-        ["awaitable", "await self._store.delete(scope, ref, version)", "unresolved"],
-        ["wrapper", "await self._append_change(scope, ref, current.entry.type, 'delete', self._written_by, version, None)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
-      ],
-      "MemoryWriter.merge": [
-        ["queue", "await self._store.get(scope, keep_ref)", "unresolved"],
-        ["queue", "await self._store.get(scope, drop_ref)", "unresolved"],
-        ["awaitable", "await self._store.merge(scope, keep_ref, keep_version, drop_ref, drop_version, draft)", "unresolved"],
-        ["wrapper", "await self._append_change(scope, keep_ref, draft.type, 'merge', self._written_by, keep_version, result.version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"],
-        ["wrapper", "await self._append_change(scope, drop_ref, drop.entry.type, 'delete', self._written_by, drop_version, None)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
+      "MemoryWriter.delete": [
+        ["queue", "await self._store.get(target, ref)", "unresolved"],
+        ["awaitable", "await self._store.delete(target, ref, version, keep_copy=keep_copy, host=self._host)", "unresolved"]
       ],
       "MemoryWriter.save": [
-        ["wrapper", "await self._draft(request, view)", "unresolved", "chrys.service.memory.operations.MemoryWriter._draft"],
-        ["awaitable", "await self._store.create(scope, draft)", "unresolved"],
-        ["wrapper", "await self._append_change(scope, result.ref, draft.type, 'create', self._written_by, None, result.version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"],
-        ["queue", "await self._store.get(scope, request.ref)", "unresolved"],
-        ["wrapper", "await self._draft(request, view, current=entry, title_only=title_only, restoring=restoring, occurrences=occurrences)", "unresolved", "chrys.service.memory.operations.MemoryWriter._draft"],
-        ["awaitable", "await self._store.restore_and_update(scope, request.ref, version, draft)", "unresolved"],
-        ["awaitable", "await self._store.update(scope, request.ref, version, draft)", "unresolved"],
-        ["wrapper", "await self._append_change(scope, request.ref, draft.type, 'restore' if restoring or current.archived else 'update', self._written_by, version, updated_version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
-      ],
-      "MemoryWriter.withdraw": [
-        ["queue", "await self._store.get(scope, ref)", "unresolved"],
-        ["awaitable", "await self._store.update(scope, ref, version, draft, keep_updated=True)", "unresolved"],
-        ["wrapper", "await self._append_change(scope, ref, draft.type, 'withdraw', self._written_by, version, updated_version)", "unresolved", "chrys.service.memory.operations.MemoryWriter._append_change"]
-      ]
-    },
-    "chrys.service.memory.rules": {
-      "RuleList.read": [
-        ["thread_pool", "await asyncio.to_thread(self._read)", "unresolved"]
-      ],
-      "RuleList.replace": [
-        ["thread_pool", "await asyncio.to_thread(self._replace, tuple(dict.fromkeys(refs)))", "unresolved"]
-      ]
-    },
-    "chrys.service.memory.storage.file_change_log": {
-      "FileChangeLog.append": [
-        ["thread_pool", "await asyncio.to_thread(self._append, change)", "unresolved"]
+        ["awaitable", "await self._new_draft(request, view)", "unresolved"],
+        ["awaitable", "await self._store.create_guarded(target, draft, self._other_scopes(target), host=self._host)", "unresolved"],
+        ["queue", "await self._store.get(target, request.ref)", "unresolved"],
+        ["awaitable", "await self._updated_draft(request, view, current.entry)", "unresolved"],
+        ["awaitable", "await self._store.update_guarded(target, request.ref, request.version, draft, self._other_scopes(target), host=self._host)", "unresolved"]
       ]
     },
     "chrys.service.memory.storage.file_store": {
-      "FileMemoryStore.archive": [
-        ["wrapper", "await _run(lambda: self._archive(scope, name, ref, version))", "unresolved", "chrys.service.memory.storage.file_store._run"]
-      ],
       "FileMemoryStore.catalog": [
         ["wrapper", "await self.list_entries(scope)", "unresolved", "chrys.service.memory.storage.file_store.FileMemoryStore.list_entries"]
       ],
-      "FileMemoryStore.consolidate": [
-        ["wrapper", "await _run(lambda: self._consolidate(scope, names, keep_draft, updated=updated))", "unresolved", "chrys.service.memory.storage.file_store._run"]
-      ],
       "FileMemoryStore.create": [
-        ["wrapper", "await _run(lambda: self._create(scope, draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+        ["wrapper", "await self.create_guarded(scope, draft)", "unresolved", "chrys.service.memory.storage.file_store.FileMemoryStore.create_guarded"]
+      ],
+      "FileMemoryStore.create_guarded": [
+        ["wrapper", "await _run(lambda: self.create_guarded_sync(scope, draft, tuple(other_scopes), host=host))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.delete": [
-        ["wrapper", "await _run(lambda: self._delete(scope, name, ref, version))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+        ["wrapper", "await _run(lambda: self._delete(scope, name, ref, version, keep_copy, host))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
+      "FileMemoryStore.delete_duplicate": [
+        ["wrapper", "await _run(lambda: self._delete_duplicate(scope, name, ref, version, host))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.get": [
         ["wrapper", "await _run(read)", "unresolved", "chrys.service.memory.storage.file_store._run"]
@@ -5159,45 +5104,31 @@
         ["wrapper", "await _run(self._list_projects)", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.merge": [
-        ["wrapper", "await _run(lambda: self._merge(scope, keep_name, keep_ref, keep_version, drop_name, drop_ref, drop_version, keep_draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+        ["wrapper", "await _run(lambda: self._merge(scope, names, keep_draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
-      "FileMemoryStore.read_version_bytes": [
-        ["wrapper", "await _run(read)", "unresolved", "chrys.service.memory.storage.file_store._run"]
-      ],
-      "FileMemoryStore.restore": [
-        ["wrapper", "await _run(lambda: self._restore(scope, name, ref))", "unresolved", "chrys.service.memory.storage.file_store._run"]
-      ],
-      "FileMemoryStore.restore_and_update": [
-        ["wrapper", "await _run(lambda: self._restore_and_update(scope, name, ref, version, draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      "FileMemoryStore.retire": [
+        ["wrapper", "await _run(lambda: self._retire(scope, tuple(ids), tuple(sources)))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.search": [
         ["wrapper", "await _run(scan_all)", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
+      "FileMemoryStore.sweep_retired": [
+        ["wrapper", "await _run(lambda: self._sweep_scope(scope))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
+      "FileMemoryStore.unpin_conflict": [
+        ["wrapper", "await _run(lambda: self._unpin_conflict(targets))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.unreadable": [
         ["wrapper", "await _run(lambda: _scan(self._scope_dir(scope), scope.scope))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "FileMemoryStore.update": [
-        ["wrapper", "await _run(lambda: self._update(scope, name, ref, version, draft, keep_updated=keep_updated))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+        ["wrapper", "await _run(lambda: self._update(scope, name, ref, version, draft))", "unresolved", "chrys.service.memory.storage.file_store._run"]
+      ],
+      "FileMemoryStore.update_guarded": [
+        ["wrapper", "await _run(lambda: self.update_guarded_sync(scope, ref, version, draft, tuple(other_scopes), host=host))", "unresolved", "chrys.service.memory.storage.file_store._run"]
       ],
       "_run": [
         ["thread_pool", "await asyncio.to_thread(work)", "unresolved"]
-      ]
-    },
-    "chrys.service.memory.usage": {
-      "UsageLog.carry": [
-        ["wrapper", "await self.read()", "unresolved", "chrys.service.memory.usage.UsageLog.read"],
-        ["wrapper", "await self.record(records)", "unresolved", "chrys.service.memory.usage.UsageLog.record"]
-      ],
-      "UsageLog.read": [
-        ["thread_pool", "await asyncio.to_thread(self._read)", "unresolved"]
-      ],
-      "UsageLog.record": [
-        ["thread_pool", "await asyncio.to_thread(self._append, tuple(records))", "unresolved"]
-      ]
-    },
-    "chrys.service.memory.verification": {
-      "verify_evidence": [
-        ["thread_pool", "await asyncio.to_thread(capture_file, project, project_root, evidence.path)", "unresolved"]
       ]
     },
     "chrys.service.mutations.git_state": {
@@ -5596,6 +5527,26 @@
     "chrys.service.tools.builtins.doc_converter.__init__": {
       "DocConverterTools.convert_document": [
         ["wrapper", "await run_spill_finalizer(self._convert_document_sync, parser, resolved, path, display_resolved, display_ext, ext, extract_images)", "unresolved", "chrys.service.tools.spill.run_spill_finalizer"]
+      ]
+    },
+    "chrys.service.tools.builtins.memory": {
+      "NativeMemoryTools.catalog": [
+        ["awaitable", "await self.reader.catalog()", "unresolved"]
+      ],
+      "NativeMemoryTools.delete": [
+        ["awaitable", "await self.writer.delete(ref, version, confirm=True, approval=DeleteApproval(ref, version, grant.request_id, user_confirmed=True))", "unresolved"]
+      ],
+      "NativeMemoryTools.read": [
+        ["awaitable", "await self.reader.read(ref)", "unresolved"]
+      ],
+      "NativeMemoryTools.save": [
+        ["awaitable", "await self.writer.save(SaveRequest(title, body, applies_when, 'project', sources=(QuoteClaim('quote', quote, item=item),), ref=ref, version=version), view)", "unresolved"]
+      ],
+      "NativeMemoryTools.search": [
+        ["awaitable", "await self.reader.search(query, cursor=cursor)", "unresolved"]
+      ],
+      "bind_native_memory": [
+        ["thread_pool", "await asyncio.to_thread(bind_project, cwd)", "unresolved"]
       ]
     },
     "chrys.service.tools.builtins.search": {

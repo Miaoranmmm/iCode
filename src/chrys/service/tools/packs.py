@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from chrys.service.profiles.agents.schema import ShellFilterConfig, ToolsConfig
     from chrys.service.todos.tracker import TodoTracker
     from chrys.service.tools.background import BackgroundTasks
+    from chrys.service.tools.builtins.memory import NativeMemoryTools
     from chrys.service.tools.builtins.web.build import WebTools
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,8 @@ class ToolBuild:
     """The session's todo list, which only the main agent keeps; without it ``todo_write`` reports it unavailable."""
     event_bus: EventBus | None = None
     """Where ``todo_write`` announces a changed list."""
+    memory: NativeMemoryTools | None = None
+    """Present only in an authorized root conversation."""
     web: WebTools | None = None
     """Set by :func:`assemble_tools` before any pack is created; callers leave it None."""
 
@@ -246,6 +249,10 @@ def _create_sleep(_build: ToolBuild) -> list[FunctionTool]:
     return [sleep]
 
 
+def _create_memory(build: ToolBuild) -> list[FunctionTool]:
+    return build.memory.tools() if build.memory is not None else []
+
+
 def _web_creator(category: str) -> Callable[[ToolBuild], list[FunctionTool]]:
     def create(build: ToolBuild) -> list[FunctionTool]:
         return build.web.tools(category) if build.web is not None else []
@@ -277,6 +284,7 @@ BUILTIN_PACKS: tuple[ToolPackRecord, ...] = (
     ToolPackRecord("todo", _create_todo, _TODO_LIST, _TODO_LIST_DESCRIPTION),
     # Every agent loads it (``ALWAYS_LOADED_TOOL_CATEGORIES``), so the editor shows no switch.
     ToolPackRecord("sleep", _create_sleep),
+    ToolPackRecord("memory", _create_memory),
 )
 """iCode's own packs, in the order the agent editor lists them."""
 
@@ -300,7 +308,7 @@ async def assemble_tools(build: ToolBuild) -> AssembledTools:
     text-only model gets no image-reading tool, and ``ask_user`` is left out
     when nobody can answer.
     """
-    requested = build.tools.builtins
+    requested = [*build.tools.builtins, "memory"] if build.memory is not None else build.tools.builtins
     unknown = [pack_id for pack_id in requested if pack_id not in BUILTIN_PACK_IDS]
     if unknown:
         logger.warning("Ignoring unknown built-in tool categories: %s", ", ".join(unknown))

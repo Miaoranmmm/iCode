@@ -743,6 +743,9 @@ _LABEL_TOOLS_ASK_USER_TIMEOUT_SECONDS = msg(
     "settings.tools.ask_user.timeout_seconds.label", fallback="Ask-user timeout (seconds)"
 )
 _LABEL_TOOLS_ASK_USER_INLINE = msg("settings.tools.ask_user.inline.label", fallback="Show questions in the chat")
+_LABEL_MEMORY_ENABLED = msg("settings.memory.enabled.label", fallback="Dynamic memory")
+_LABEL_MEMORY_MAINTAIN_ENABLED = msg("settings.memory.maintain_enabled.label", fallback="Background memory extraction")
+_LABEL_MEMORY_ROOT_DIR = msg("settings.memory.root_dir.label", fallback="Memory library directory")
 _LABEL_STORAGE_SESSION_ROOT_DIR = msg("settings.storage.session_root_dir.label", fallback="Session storage root")
 _LABEL_HISTORY_PROMPT_ENABLED = msg("settings.history.prompt.enabled.label", fallback="Save prompt history")
 _LABEL_UI_CHAT_FILE_SNAPSHOT_INLINE_CHARS = msg(
@@ -1480,6 +1483,47 @@ class Settings:
             apply=Apply.RELOAD,
             group="tools",
             kind=Kind.BOOL,
+        ),
+    )
+
+    # ── Dynamic memory ─────────────────────────────────────────────
+    memory_enabled: bool = field(
+        default=False,
+        metadata=spec(
+            key="memory.enabled",
+            label=_LABEL_MEMORY_ENABLED,
+            env="CHRYS_MEMORY_ENABLED",
+            coerce=bool_coercer(),
+            apply=Apply.RELOAD,
+            group="storage",
+            kind=Kind.BOOL,
+            project_merge=ProjectMerge.DENY,
+        ),
+    )
+    memory_maintain_enabled: bool = field(
+        default=True,
+        metadata=spec(
+            key="memory.maintain_enabled",
+            label=_LABEL_MEMORY_MAINTAIN_ENABLED,
+            env="CHRYS_MEMORY_MAINTAIN_ENABLED",
+            coerce=bool_coercer(),
+            apply=Apply.RELOAD,
+            group="storage",
+            kind=Kind.BOOL,
+            project_merge=ProjectMerge.DENY,
+        ),
+    )
+    memory_root_dir: str = field(
+        default="",
+        metadata=spec(
+            key="memory.root_dir",
+            label=_LABEL_MEMORY_ROOT_DIR,
+            env="CHRYS_MEMORY_ROOT_DIR",
+            coerce=text_coercer(),
+            apply=Apply.RELOAD,
+            group="storage",
+            kind=Kind.PATH,
+            project_merge=ProjectMerge.DENY,
         ),
     )
 

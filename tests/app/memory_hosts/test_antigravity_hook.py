@@ -22,8 +22,7 @@ from chrys.app.memory_hosts.antigravity.registry import AntigravityRegistry, can
 from chrys.app.memory_hosts.host_process import HostKey, ProcessInfo
 from chrys.service.memory.project import bind_project
 from chrys.service.memory.storage.file_store import FileMemoryStore
-from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryEntryDraft, MemoryOperationError, Quote
-from chrys.service.memory.tuning import V0
+from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryEntryDraft, MemoryOperationError, UserQuote
 from tests.support.paths import SRC_ROOT
 
 CONVERSATION = "11111111-1111-4111-8111-111111111111"
@@ -117,11 +116,10 @@ async def seed(store: FileMemoryStore, *, title: str = "Use SQLite", project: st
     await store.create(
         scope,
         MemoryEntryDraft(
-            "intent",
-            title,
-            f"{title} for durable local state.",
-            "model",
-            quotes=(Quote(title, "message", "s"),),
+            title=title,
+            body=f"{title} for durable local state.",
+            written_by="model",
+            sources=(UserQuote(title, "s"),),
         ),
     )
 
@@ -135,6 +133,111 @@ def startup(harness: Harness, *, conversation: str = CONVERSATION, cwd: Path | N
         "artifactDirectoryPath": str(harness.artifacts),
         "stepIdx": 0,
     }
+
+
+async def test_a_root_session_start_authorizes_the_bound_profile_and_schedules_once(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.app.memory_hosts.antigravity.history import sessions_index_path
+
+    launches: list[tuple[object, ...]] = []
+
+    def fake_start(
+        root: Path,
+        *,
+        project_dir: Path,
+        project_id: str,
+        model_profile: str,
+        active_count: int | None = None,
+    ) -> str:
+        launches.append((root, project_dir, project_id, model_profile, active_count))
+        return "launched"
+
+    monkeypatch.setattr("chrys.app.memory_hosts.maintain.maybe_start", fake_start)
+    monkeypatch.setattr(hook, "_authorized_profile", lambda selector: ("canonical-profile", "a" * 64))
+    store = FileMemoryStore(harness.registry.root)
+    await seed(store)
+    await hook.session_start(
+        startup(harness),
+        store=store,
+        output=io.StringIO(),
+        diagnostic=io.StringIO(),
+        auto_extract_profile="deepseek",
+    )
+
+    rows = [
+        json.loads(line)
+        for line in sessions_index_path(store.root).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["schema"] == 3 and row["kind"] == "authorization"
+    assert row["project_dir"] == str(harness.workspace)
+    assert row["transcript_path"] == str(harness.transcript)
+    assert row["model_profile"] == "deepseek"
+    assert row["profile_id"] == "canonical-profile"
+    assert row["profile_fingerprint"] == "a" * 64
+    assert row["generation"] == 1 and row["cursor"] == 1
+    assert launches == [(store.root, harness.workspace, row["project_id"], "deepseek", 1)]
+
+
+async def test_a_reauthorization_records_the_whole_existing_transcript_as_covered(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.app.memory_hosts.antigravity.history import sessions_index_path
+
+    monkeypatch.setattr("chrys.app.memory_hosts.maintain.maybe_start", lambda *args, **kwargs: "existing")
+    monkeypatch.setattr(hook, "_authorized_profile", lambda selector: ("canonical-profile", "a" * 64))
+    harness.transcript.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "step_index": step,
+                    "source": "USER_EXPLICIT",
+                    "content": f"<USER_REQUEST>\nOld request {step}.\n</USER_REQUEST>",
+                }
+            )
+            + "\n"
+            for step in range(2)
+        ),
+        encoding="utf-8",
+    )
+    store = FileMemoryStore(harness.registry.root)
+    await seed(store)
+    await hook.session_start(
+        startup(harness),
+        store=store,
+        output=io.StringIO(),
+        diagnostic=io.StringIO(),
+        auto_extract_profile="deepseek",
+    )
+
+    rows = [
+        json.loads(line)
+        for line in sessions_index_path(store.root).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert rows[0]["cursor"] == 2
+
+
+async def test_without_a_configured_background_profile_nothing_is_authorized(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.app.memory_hosts.antigravity.history import sessions_index_path
+
+    launches: list[object] = []
+    monkeypatch.setattr(
+        "chrys.app.memory_hosts.maintain.maybe_start",
+        lambda *args, **kwargs: launches.append((args, kwargs)),
+    )
+    store = FileMemoryStore(harness.registry.root)
+    await hook.session_start(startup(harness), store=store, output=io.StringIO(), diagnostic=io.StringIO())
+
+    assert not sessions_index_path(store.root).exists()
+    assert launches == []
 
 
 def test_memory_call_only_matches_our_server_and_memory_tools(harness: Harness) -> None:
@@ -218,15 +321,13 @@ async def test_session_start_injects_the_workspace_catalog_once(harness: Harness
     await seed(store)
     await seed(store, title="Use the project linter", project=str(harness.workspace))
     output = io.StringIO()
-    await hook.session_start(startup(harness), store=store, output=output, diagnostic=io.StringIO(), tuning=V0)
+    await hook.session_start(startup(harness), store=store, output=output, diagnostic=io.StringIO())
     document = json.loads(output.getvalue())
     text = document["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "Use SQLite" in text and "Use the project linter" in text
 
     sub = io.StringIO()
-    await hook.session_start(
-        startup(harness, conversation="sub"), store=store, output=sub, diagnostic=io.StringIO(), tuning=V0
-    )
+    await hook.session_start(startup(harness, conversation="sub"), store=store, output=sub, diagnostic=io.StringIO())
     assert sub.getvalue() == ""
 
     empty = io.StringIO()
@@ -235,12 +336,11 @@ async def test_session_start_injects_the_workspace_catalog_once(harness: Harness
         store=FileMemoryStore(harness.root / "empty"),
         output=empty,
         diagnostic=io.StringIO(),
-        tuning=V0,
     )
     assert empty.getvalue() == ""
 
 
-async def test_session_start_keeps_global_memories_when_the_project_cannot_bind(
+async def test_session_start_injects_nothing_when_the_project_cannot_bind(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = FileMemoryStore(harness.registry.root)
@@ -253,10 +353,113 @@ async def test_session_start_keeps_global_memories_when_the_project_cannot_bind(
     monkeypatch.setattr("chrys.service.memory.project.bind_project", unavailable)
     output = io.StringIO()
     diagnostic = io.StringIO()
-    await hook.session_start(startup(harness), store=store, output=output, diagnostic=diagnostic, tuning=V0)
-    text = json.loads(output.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "Use SQLite" in text and "Use the project linter" not in text
-    assert "only global memories" in diagnostic.getvalue()
+    await hook.session_start(startup(harness), store=store, output=output, diagnostic=diagnostic)
+    # A failed binding is an unavailable workspace, never a silent global fallback.
+    assert output.getvalue() == ""
+    assert "binding is unavailable" in diagnostic.getvalue()
+
+
+def test_an_invalid_workspace_is_never_authorized_as_a_no_project_session(harness: Harness) -> None:
+    for cwd in ("", "/"):
+        payload = harness.payload(tool="memory_save")
+        payload["cwd"] = cwd
+        diagnostic = io.StringIO()
+        call = payload["toolCall"]
+        assert isinstance(call, dict)
+        args = call["args"]
+        assert isinstance(args, dict)
+        hook.issue_ticket(
+            payload,
+            "memory_save",
+            args,
+            tree=harness.tree,
+            registry=harness.registry,
+            diagnostic=diagnostic,
+            allow_global_without_project=True,
+        )
+        assert harness.tickets() == []
+        assert "workspace is invalid" in diagnostic.getvalue()
+
+
+def test_a_missing_workspace_needs_the_explicit_host_authorization(harness: Harness) -> None:
+    payload = harness.payload(tool="memory_save")
+    payload.pop("cwd")
+    diagnostic = io.StringIO()
+    call = payload["toolCall"]
+    assert isinstance(call, dict)
+    args = call["args"]
+    assert isinstance(args, dict)
+    hook.issue_ticket(
+        payload,
+        "memory_save",
+        args,
+        tree=harness.tree,
+        registry=harness.registry,
+        diagnostic=diagnostic,
+    )
+    assert harness.tickets() == []
+    assert "no project workspace" in diagnostic.getvalue()
+
+    hook.issue_ticket(
+        payload,
+        "memory_save",
+        args,
+        tree=harness.tree,
+        registry=harness.registry,
+        diagnostic=io.StringIO(),
+        allow_global_without_project=True,
+    )
+    tickets = harness.tickets()
+    assert len(tickets) == 1
+    assert tickets[0]["project_dir"] is None
+    assert tickets[0]["allow_global_without_project"] is True
+
+
+async def test_session_start_without_a_workspace_only_reads_global_when_the_host_allows_it(
+    harness: Harness,
+) -> None:
+    from chrys.app.memory_hosts.antigravity.history import sessions_index_path
+
+    store = FileMemoryStore(harness.registry.root)
+    await seed(store)
+    absent = startup(harness)
+    absent.pop("cwd")
+    denied = io.StringIO()
+    diagnostic = io.StringIO()
+    await hook.session_start(absent, store=store, output=denied, diagnostic=diagnostic)
+    assert denied.getvalue() == ""
+    assert "no project workspace" in diagnostic.getvalue()
+    assert not sessions_index_path(store.root).exists()
+
+    allowed = io.StringIO()
+    await hook.session_start(
+        absent,
+        store=store,
+        output=allowed,
+        diagnostic=io.StringIO(),
+        allow_global_without_project=True,
+    )
+    text = json.loads(allowed.getvalue())["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Use SQLite" in text
+    assert not sessions_index_path(store.root).exists()
+
+
+async def test_session_start_with_an_invalid_workspace_injects_nothing(harness: Harness) -> None:
+    store = FileMemoryStore(harness.registry.root)
+    await seed(store)
+    payload = startup(harness)
+    payload["cwd"] = "/"
+    output = io.StringIO()
+    diagnostic = io.StringIO()
+    await hook.session_start(
+        payload,
+        store=store,
+        output=output,
+        diagnostic=diagnostic,
+        allow_global_without_project=True,
+    )
+    assert output.getvalue() == ""
+    assert "workspace is invalid" in diagnostic.getvalue()
 
 
 def test_main_falls_back_to_the_event_contract_when_input_cannot_be_read(
@@ -416,7 +619,7 @@ def test_the_non_memory_fast_path_never_loads_the_heavy_host_modules(tmp_path: P
     diagnostics = result.stderr.decode("utf-8")
     assert "MODULES=\n" in diagnostics or diagnostics.endswith("MODULES=\n")
     config = next(line for line in diagnostics.splitlines() if line.startswith("CONFIG="))[len("CONFIG=") :]
-    assert not (Path(config) / "memory").exists()
+    assert not (Path(config) / "memory-v2").exists()
     assert harness.tickets() == []
 
 
@@ -425,7 +628,7 @@ def test_the_session_start_hook_sees_the_seeded_catalog(tmp_path: Path) -> None:
     config_result = run_hook(CONFIG_DIR_SCRIPT, b"", env=env, tmp_path=tmp_path)
     assert config_result.returncode == 0, config_result.stderr
     config_dir = Path(config_result.stdout.decode("utf-8").strip())
-    asyncio.run(seed(FileMemoryStore(config_dir / "memory"), title="Use the seeded memory"))
+    asyncio.run(seed(FileMemoryStore(config_dir / "memory-v2"), title="Use the seeded memory"))
     harness = payload_harness(tmp_path)
     payload = json.dumps(startup(harness)).encode("utf-8")
     result = run_hook(SESSION_START_SCRIPT, payload, env=env, tmp_path=tmp_path)
@@ -445,3 +648,22 @@ def test_an_oversized_stdin_is_drained_before_the_hook_exits(tmp_path: Path) -> 
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"decision": "allow"}
+
+
+async def test_removing_auto_extract_profile_revokes_existing_session(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.app.memory_hosts.antigravity.history import load_authorizations
+
+    monkeypatch.setattr(hook, "_authorized_profile", lambda selector: ("canonical-profile", "a" * 64))
+    monkeypatch.setattr(
+        "chrys.app.memory_hosts.maintain.maybe_start",
+        lambda root, *, project_dir, project_id, model_profile, active_count=None: "not_due",
+    )
+    store = FileMemoryStore(harness.registry.root)
+    for selected in ("deepseek", None):
+        await hook.session_start(
+            startup(harness), store=store, output=io.StringIO(), diagnostic=io.StringIO(), auto_extract_profile=selected
+        )
+        records = load_authorizations(store.root)
+        assert bool(records) is (selected is not None)

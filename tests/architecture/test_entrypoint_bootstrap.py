@@ -22,15 +22,10 @@ _AGENTS_BOOTSTRAP_SECTION = 'AGENTS.md "Architecture & control flow" section'
 _STANDALONE_ENTRYPOINT_PATHS = frozenset(
     {
         Path("src/chrys/app/memory_hosts/mcp_server.py"),
-        Path("src/chrys/app/memory_hosts/claude_code/hook.py"),
         Path("src/chrys/app/memory_hosts/antigravity/hook.py"),
-        Path("src/chrys/app/memory_hosts/extract.py"),
-        Path("src/chrys/app/memory_hosts/review.py"),
-        Path("src/chrys/app/memory_hosts/extraction_selection.py"),
-        Path("src/chrys/app/memory_hosts/tuning.py"),
-        Path("src/chrys/app/memory_hosts/metrics.py"),
-        Path("src/chrys/app/memory_hosts/extraction_compare.py"),
-        Path("src/chrys/app/memory_hosts/auto_memory_export.py"),
+        Path("src/chrys/app/memory_hosts/codex.py"),
+        Path("src/chrys/app/memory_hosts/maintain.py"),
+        Path("src/chrys/app/memory_hosts/migrate_v1_to_v2.py"),
     }
 )
 

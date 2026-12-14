@@ -1306,6 +1306,24 @@ msgstr "CHRYS_MAX_TRANSIENT_RETRIES={value} 超过上限 {limit}，已限制为 
 msgid "settings.max_transient_retries_invalid"
 msgstr "已忽略无效的 CHRYS_MAX_TRANSIENT_RETRIES={raw}；应为非负整数，将使用前端默认值。"
 
+#. English: Dynamic memory
+#. chrys-meta={"fingerprint":"28ae4291f590da5ffc0568ccf2e373c7187d5d466adffa439d20f62ac16a4f27","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.memory.enabled.label"
+msgstr "动态记忆"
+
+#. English: Background memory extraction
+#. chrys-meta={"fingerprint":"2fade7bce362d75a56b4b1c5e3dc67bc6f33bce7666b2cb343478b453480a09a","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.memory.maintain_enabled.label"
+msgstr "后台提取记忆"
+
+#. English: Memory library directory
+#. chrys-meta={"fingerprint":"90546786d4b5b2acf9b220b2ec04a68b45de7cd60c8a781f952aabcd8e111df8","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.memory.root_dir.label"
+msgstr "记忆库目录"
+
 #. English: Active model profile
 #. chrys-meta={"fingerprint":"1fa94dedf5f593c4f5b9d72de45505809a093ee822d1cd987a4ae11d4865daf5","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py

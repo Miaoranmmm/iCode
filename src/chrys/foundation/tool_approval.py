@@ -13,9 +13,23 @@ leaves unsaid. Bound copies of instance-method tools keep it (``copy.copy``).
 
 from __future__ import annotations
 
-from typing import Any, Final
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 _REQUIRES_APPROVAL_ATTR: Final[str] = "chrys_requires_approval"
+_REQUIRES_USER_APPROVAL_ATTR: Final[str] = "chrys_requires_user_approval"
+USER_APPROVAL_KEY: Final[str] = "chrys_user_approval"
+
+
+@dataclass(frozen=True, slots=True)
+class UserToolApproval:
+    """Approval from a person for one invocation and its unchanged arguments."""
+
+    request_id: str
+    arguments: Mapping[str, object]
 
 
 def declare_requires_approval(tool: Any) -> None:
@@ -26,3 +40,12 @@ def declare_requires_approval(tool: Any) -> None:
 def declares_requires_approval(tool: Any) -> bool:
     """Whether *tool* asks before it runs unless an explicit rule says otherwise."""
     return getattr(tool, _REQUIRES_APPROVAL_ATTR, False) is True
+
+
+def declare_requires_user_approval(tool: Any) -> None:
+    """Mark a tool that can only run after a one-time human approval."""
+    setattr(tool, _REQUIRES_USER_APPROVAL_ATTR, True)
+
+
+def declares_requires_user_approval(tool: Any) -> bool:
+    return getattr(tool, _REQUIRES_USER_APPROVAL_ATTR, False) is True

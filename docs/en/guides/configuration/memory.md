@@ -46,3 +46,39 @@ If an expected file is missing, check the following:
 * Does the entry type match the actual path? A file entry must point to a file, and a folder entry to a folder.
 * Is there a warning that the content exceeds 35,000 tokens or that some files were skipped?
 * Did you click "Save" after changing the configuration?
+
+## Dynamic memory in the iCode TUI
+
+Auto-memory v2 is available in iCode TUI root sessions. In your personal `settings.yaml`, set `memory.enabled` to `true`. It defaults to `false`.
+
+```yaml
+memory:
+  enabled: true
+```
+
+`memory.maintain_enabled` (default `true`, requires `memory.enabled`) controls background extraction from finished TUI root sessions. Background maintenance reads only completed sessions registered while enabled, using the bound session model. Say “remember …” or “forget this …” in a session. Deletions require your approval in the TUI. The agent reads project and authorized global memories. Static project `AGENTS.md` rules load as usual.
+
+## Antigravity memory tools
+
+Antigravity's memory tools verify quoted user messages before saving. Changing an entry's title, rule or conditions requires a quote visible in the current conversation that the entry has not already used; changing only its pin can keep the existing evidence. Permanent deletion requires the user's quoted deletion request unless the host has already obtained approval through its user interface.
+
+A shorter excerpt of an existing quote from the same message does not count as new evidence. Before sending a background extraction batch, iCode checks each conversation's authorization, transcript and model route. If you change the background model's destination, start a new Antigravity session to authorize that destination for future messages.
+
+Antigravity stores entries in `~/.chrys/memory-v2` on macOS and Linux. Background review advances through the library in batches. It can merge entries with the same rule and conditions, or retire a rule whose full text and conditions appear in a static instruction file. It backs up affected entries for 30 days.
+
+To withdraw background extraction for a conversation, remove `--auto-extract-profile` before its next session start, or run `uv run python -m chrys.app.memory_hosts.maintain --revoke-session <conversation_id>`. For an isolated library, also pass `--memory-dir <path>`. This stops future extraction from that conversation and keeps existing entries.
+
+Background maintenance reads each instruction file up to 64 KiB. A project's single-line `GEMINI.md` reference must point to a relative file inside that project and cannot use symbolic links. Migration builds and verifies a private staging library before publishing the target directory; identity conflicts within a scope stop publication. An incomplete migration leaves the target unpublished and saves its diagnostic manifest in the backup directory.
+
+A missing `extraction.json` allows migration without an old extraction baseline. If the file exists but cannot be read or parsed, migration remains incomplete, leaves the target unpublished and exits with a nonzero status.
+
+## Codex memory tools
+
+Codex can use `memory_search`, `memory_read`, and `memory_save` against the same `memory-v2` library as Antigravity. Configure the `chrys-memory` MCP server with `python -m chrys.app.memory_hosts.mcp_server --host codex --mode read-write` using the environment where iCode is installed.
+
+Configure two Codex hooks with the command `python -m chrys.app.memory_hosts.codex` in that same environment.
+
+- `SessionStart` with the matcher `^(startup|clear|fork)$` adds the current workspace and global memory catalog to the first request of each new chat. Use `"additionalContextLimit": 0` on the handler so Codex keeps the complete catalog within iCode's own budget. The catalog follows the same pinned-entry rules as Antigravity.
+- `PreToolUse` with the matcher `^mcp__chrys[-_]memory__memory_(search|read|save)$` connects the memory tools to the current chat. When asking Codex to save a memory, give the rule in the same message. Codex verifies the quote against your current turn and defaults to the current workspace.
+
+Review and trust both hooks in Codex, then start a new chat.

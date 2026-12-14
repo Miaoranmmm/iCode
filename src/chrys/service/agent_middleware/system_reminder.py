@@ -90,6 +90,7 @@ from chrys.foundation.models.turns import opens_turn
 from chrys.kernel import EXCLUDED_KEY, ChatResponse, Message, is_local_history_conversation_id
 from chrys.kernel.middleware import ChatMiddleware
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
+from chrys.service.session.memory_sources import MEMORY_CATALOG_PREFIX
 
 from .reminders import ReminderSources, build_sources
 from .reminders.extension_context import withdrawn_notice as extension_withdrawn_notice
@@ -347,6 +348,7 @@ class TurnReminderState:
     """Turn-start background commands of the main agent (None when it never had any)."""
     skill_catalog: str | None = None
     mcp_instructions: str | None = None
+    memory_catalog: str | None = None
     extension_catalogs: tuple[tuple[str, str], ...] | None = None
     """``(catalog name, text)`` per extension context that gave text this turn; None until asked."""
     switch: SwitchSnapshot | None = None
@@ -497,6 +499,8 @@ class SystemReminderMiddleware(ChatMiddleware):
         mcp_instructions_provider: Callable[[], str | None] | None = None,
         file_change_provider: Callable[[], str | None] | None = None,
         extension_contexts: Sequence[BoundContext] = (),
+        memory_catalog_provider: Callable[[], Awaitable[str | None]] | None = None,
+        memory_catalog_name: str = "",
         last_words: LastWordsPort | None = None,
     ) -> None:
         """*last_words* comes from ``create_reminder``; the middleware keeps its turns on the state's holder.
@@ -524,6 +528,8 @@ class SystemReminderMiddleware(ChatMiddleware):
             extension_contexts=extension_contexts,
         )
         sources = self._sources
+        self._memory_catalog_provider = memory_catalog_provider
+        self._memory_catalog_name = memory_catalog_name
         self._withdrawn_notices = _withdrawn_notices(
             (
                 sources.runtime_env,
@@ -534,6 +540,8 @@ class SystemReminderMiddleware(ChatMiddleware):
                 sources.mcp,
             )
         )
+        if memory_catalog_name:
+            self._withdrawn_notices[memory_catalog_name] = "The workspace memory catalog is now empty."
         # The catalogs a service-side conversation holds, keyed by the handle
         # its last answered call returned (see the module docstring).
         self._held_catalogs: tuple[str, dict[str, str]] | None = None
@@ -903,7 +911,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         state.skill_catalog = self._sources.skills.snapshot()
 
     async def refresh_extension_context(self, prompt: str, *, keep: bool = False) -> tuple[Warning, ...]:
-        """Ask the agent's extension contexts for the prepared turn's text; the failures to report come back.
+        """Ask the prepared turn's asynchronous context sources for their text.
 
         *prompt* is what the turn was asked to do. With *keep*, a turn that
         already has their text keeps it: a retry that preserved the turn's
@@ -922,6 +930,8 @@ class SystemReminderMiddleware(ChatMiddleware):
             self._turns.install_local(state)
         if keep and state.extension_catalogs is not None:
             return ()
+        if self._memory_catalog_provider is not None:
+            state.memory_catalog = await self._memory_catalog_provider()
         catalogs, warnings = await self._sources.extension_context.collect(prompt)
         state.extension_catalogs = catalogs
         return warnings
@@ -1088,6 +1098,7 @@ class SystemReminderMiddleware(ChatMiddleware):
                 (self._sources.background_tasks.name, state.background_tasks),
                 (self._sources.skills.name, state.skill_catalog),
                 (self._sources.mcp.name, state.mcp_instructions),
+                (self._memory_catalog_name, state.memory_catalog),
                 *(state.extension_catalogs or ()),
                 (self._sources.archive_pointer.name, self._sources.archive_pointer.current_text()),
             )
@@ -1158,7 +1169,14 @@ class SystemReminderMiddleware(ChatMiddleware):
 
     def _rendered_records(self, messages: Sequence[Message]) -> list[list[_ReminderItem]]:
         """Each message's recorded reminders as this session renders them, parsed once per call."""
-        return [[self._rendered(item) for item in items] for items in _records_of(messages)]
+        return [
+            [
+                self._rendered(item)
+                for item in items
+                if not (item.name or "").startswith(MEMORY_CATALOG_PREFIX) or item.name == self._memory_catalog_name
+            ]
+            for items in _records_of(messages)
+        ]
 
     def _rendered(self, item: _ReminderItem) -> _ReminderItem:
         """A recorded reminder as this session renders it.

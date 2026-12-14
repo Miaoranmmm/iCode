@@ -24,7 +24,12 @@ from chrys.foundation.events.types import (
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.paths import resolve_workspace_path
-from chrys.foundation.tool_approval import declares_requires_approval
+from chrys.foundation.tool_approval import (
+    USER_APPROVAL_KEY,
+    UserToolApproval,
+    declares_requires_approval,
+    declares_requires_user_approval,
+)
 from chrys.foundation.tool_kinds import (
     KIND_FILESYSTEM_READ,
     KIND_FILESYSTEM_WRITE,
@@ -340,6 +345,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         tool_order = get_tool_invocation_order(context)
 
         tool_kind = get_tool_kind(context.function) or self._tool_kinds.get(tool_name, "")
+        requires_person = declares_requires_user_approval(context.function)
         dev_sub_agent_review = (
             self._dev_mode and tool_kind == KIND_SUB_AGENT and self._approval_mode != ApprovalMode.BYPASS
         )
@@ -358,6 +364,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         )
         if (
             not policy_requires_approval
+            and not requires_person
             and not dev_sub_agent_review
             and not sensitive_shell
             and not sensitive_filesystem_read
@@ -440,7 +447,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 return
 
         # BYPASS — silently auto-approve without ever publishing a request.
-        if self._approval_mode == ApprovalMode.BYPASS:
+        if self._approval_mode == ApprovalMode.BYPASS and not requires_person:
             self._decisions.append(
                 _decision(
                     request_id="",
@@ -470,7 +477,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         # branches above without copying or coercing their result.
         parsed_args = cast("dict[str, Any]", parsed_args)
 
-        binding = self._reuse if self._reuse is not None and self._reuse.supports(context) else None
+        binding = (
+            self._reuse if not requires_person and self._reuse is not None and self._reuse.supports(context) else None
+        )
         reuse: PreparedReuse | None = None
         if binding is not None:
             sensitive = sensitive_shell or sensitive_filesystem_read or sensitive_filesystem_write
@@ -525,6 +534,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         self._approval_mode is ApprovalMode.AUTO
                         and self._approval_judge is not None
                         and not dev_sub_agent_review
+                        and not requires_person
                     )
                     if judging:
                         # Frontends may synchronously block auto-fulfilment while handling
@@ -621,11 +631,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await judge_task
 
-            approved = response.approved
+            modified_args = response.modified_args
+            exact_user_approval = correlation.resolved_by_event and not modified_args
+            approved = response.approved and (not requires_person or exact_user_approval)
             # Only a person's own answer can remember an approval, never the judge's.
             remember_choice = response.remember_choice if approved and correlation.resolved_by_event else ""
             reason = response.reason.strip()
-            modified_args = response.modified_args
             status = "user_approved" if approved else "user_rejected"
             decision["status"] = status
             if reason:
@@ -653,6 +664,8 @@ class ApprovalMiddleware(FunctionMiddleware):
             raise
 
         if approved:
+            if requires_person:
+                context.metadata[USER_APPROVAL_KEY] = UserToolApproval(request_id, dict(parsed_args))
             targets = reuse.targets if reuse is not None else None
             if modified_args:
                 context.arguments = {**parsed_args, **modified_args}

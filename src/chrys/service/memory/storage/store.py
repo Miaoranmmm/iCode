@@ -2,11 +2,15 @@
 
 """Memory entries and the storage interface every backend implements.
 
-An entry is one remembered requirement (``intent``, backed by the user's own
-words) or finding (``engineering``, backed by evidence). This module holds the
-backend-neutral part: the entry schema with its limits, the scope an entry
+An entry is one remembered requirement in the user's own words. This module
+holds the backend-neutral part: the schema with its limits, the scope an entry
 lives in, the ``MemoryStore`` protocol and the error kinds callers see. How
 entries are laid out, locked and versioned is the backend's business.
+
+``schema: 2`` keeps only what the minimal kernel needs: the rule text, when it
+applies, whether it is pinned, and the user messages that support it. There is
+no topic, no status and no evidence: a fact the user did not state is not a
+memory.
 """
 
 from __future__ import annotations
@@ -17,54 +21,39 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
-from chrys.service.memory.topics import topic_problems
-
 if TYPE_CHECKING:
-    from chrys.service.memory.basis import BasisResult
+    from collections.abc import Sequence
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 
-MemoryType = Literal["intent", "engineering"]
-MemoryStatus = Literal["withdrawn"]
 ScopeName = Literal["project", "global"]
 WrittenBy = Literal["model", "user", "extraction"]
-QuoteVia = Literal["message", "remember", "cli"]
 ProjectAnchor = Literal["git", "dir"]
 MemoryErrorKind = Literal[
     "memory_invalid_input",
     "memory_quote_not_found",
-    "memory_evidence_not_found",
-    "memory_evidence_ambiguous",
-    "memory_evidence_candidate_expired",
     "memory_source_wrong_session",
+    "memory_quote_ambiguous",
     "memory_not_found",
     "memory_version_conflict",
     "memory_full",
     "memory_entry_invalid",
     "memory_store_unavailable",
-    "merge_partial",
+    "memory_store_busy",
+    "memory_registry_unavailable",
 ]
 
-MEMORY_TYPES: Final[tuple[MemoryType, ...]] = ("intent", "engineering")
 SCOPE_NAMES: Final[tuple[ScopeName, ...]] = ("project", "global")
 WRITERS: Final[tuple[WrittenBy, ...]] = ("model", "user", "extraction")
-QUOTE_VIAS: Final[tuple[QuoteVia, ...]] = ("message", "remember", "cli")
 
 MAX_TITLE: Final = 80
 MAX_APPLIES_WHEN: Final = 200
 MAX_BODY: Final = 1500
-# MAX_QUOTES and MAX_EVIDENCE are what one request may carry; an entry may store more, because
-# a consolidated entry keeps every original source. The stored caps are the anomaly guard.
-MAX_QUOTES: Final = 3
+# MAX_SOURCES is what one request may carry; an entry may store more, because a
+# consolidated entry keeps every original source. The stored cap is the anomaly guard.
+MAX_SOURCES: Final = 3
+MAX_STORED_SOURCES: Final = 12
 MAX_QUOTE: Final = 500
-# A quote the user typed straight into /remember or the CLI is the whole entry, not an excerpt.
-MAX_DIRECT_QUOTE: Final = 1500
-MAX_CONTEXT: Final = 600
-MAX_EVIDENCE: Final = 6
-MAX_STORED_QUOTES: Final = 12
-MAX_STORED_EVIDENCE: Final = 16
-MAX_EXCERPT: Final = 600
-MAX_ARGS: Final = 200
 MAX_ENTRY_BYTES: Final = 16 * 1024
 MAX_ENTRIES_PER_SCOPE: Final = 500
 SEARCH_PAGE_SIZE: Final = 10
@@ -92,76 +81,25 @@ class MemoryInputRejected(MemoryOperationError):
 
 
 # ---------------------------------------------------------------------------
-# Sources: what an entry rests on
+# Sources: the user's own words
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
-class Quote:
-    """The user's own words. *session* is ``None`` only when they were typed outside any session (the CLI)."""
+class UserQuote:
+    """One user message fragment an entry rests on.
+
+    *item* is the host's stable message id when it has one; it disambiguates a
+    quote that appears in several messages of one session. *session* is
+    required: a rule with no conversation behind it is not verifiable, so it
+    is not stored.
+    """
 
     text: str
-    via: QuoteVia
-    session: str | None = None
-    at: str | None = None
+    session: str
     item: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class Context:
-    """The agent's proposal the user was answering; it shows what was agreed to, not the user's words."""
-
-    text: str
-    session: str | None = None
     at: str | None = None
-    item: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ToolResultEvidence:
-    """A passage from a tool result seen in a session."""
-
-    tool: str
-    args: str
-    excerpt: str
-    session: str | None = None
-    at: str | None = None
-    item: str | None = None
-    kind: Literal["tool_result"] = "tool_result"
-
-
-@dataclass(frozen=True, slots=True)
-class FileEvidence:
-    """A project file as it was when the entry was saved; *sha256* is ``None`` for files over 2 MiB."""
-
-    project: str
-    path: str
-    sha256: str | None
-    bytes: int
-    kind: Literal["file"] = "file"
-
-
-@dataclass(frozen=True, slots=True)
-class ReferenceEvidence:
-    """A URL or document name, recorded as given and never fetched."""
-
-    ref: str
-    note: str | None = None
-    kind: Literal["reference"] = "reference"
-
-
-@dataclass(frozen=True, slots=True)
-class UserReportEvidence:
-    """A fact the user stated, quoted from their message; reported, not independently verified."""
-
-    excerpt: str
-    session: str | None = None
-    at: str | None = None
-    item: str | None = None
-    kind: Literal["user_report"] = "user_report"
-
-
-Evidence = ToolResultEvidence | FileEvidence | ReferenceEvidence | UserReportEvidence
+    host: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -169,22 +107,38 @@ Evidence = ToolResultEvidence | FileEvidence | ReferenceEvidence | UserReportEvi
 # ---------------------------------------------------------------------------
 
 
+def with_retained_sources(existing: Sequence[UserQuote], incoming: Sequence[UserQuote]) -> tuple[UserQuote, ...]:
+    """*existing* quotes first, then *incoming* ones not already stored.
+
+    An update never drops the evidence an entry has already accumulated: a later
+    deletion must register every source key the entry rested on, or the same
+    words could rebuild it. Going over the stored cap is refused rather than
+    silently trimming that history.
+    """
+    merged = list(existing)
+    seen = set(merged)
+    for quote in incoming:
+        if quote not in seen:
+            seen.add(quote)
+            merged.append(quote)
+    if len(merged) > MAX_STORED_SOURCES:
+        raise MemoryInputRejected(
+            "memory_invalid_input",
+            f"An entry keeps at most {MAX_STORED_SOURCES} sources; save the new information as a new entry instead.",
+        )
+    return tuple(merged)
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryEntryDraft:
     """An entry before the backend gives it an id and timestamps; its scope comes from the ``MemoryScope``."""
 
-    type: MemoryType
     title: str
     body: str
     written_by: WrittenBy
     applies_when: str | None = None
-    quotes: tuple[Quote, ...] = ()
-    context: Context | None = None
-    evidence: tuple[Evidence, ...] = ()
-    status: MemoryStatus | None = None
-    status_basis: Quote | None = None
-    merged_from: tuple[str, ...] = ()
-    topic: str | None = None
+    sources: tuple[UserQuote, ...] = ()
+    pinned: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,20 +147,14 @@ class MemoryEntry:
 
     id: str
     scope: ScopeName
+    pinned: bool
+    title: str
     created: str
     updated: str
-    type: MemoryType
-    title: str
-    body: str
     written_by: WrittenBy
+    body: str
     applies_when: str | None = None
-    quotes: tuple[Quote, ...] = ()
-    context: Context | None = None
-    evidence: tuple[Evidence, ...] = ()
-    status: MemoryStatus | None = None
-    status_basis: Quote | None = None
-    merged_from: tuple[str, ...] = ()
-    topic: str | None = None
+    sources: tuple[UserQuote, ...] = ()
 
     @property
     def ref(self) -> str:
@@ -215,18 +163,12 @@ class MemoryEntry:
     def draft(self) -> MemoryEntryDraft:
         """The entry's content without its identity and timestamps."""
         return MemoryEntryDraft(
-            type=self.type,
             title=self.title,
             body=self.body,
             written_by=self.written_by,
             applies_when=self.applies_when,
-            quotes=self.quotes,
-            context=self.context,
-            evidence=self.evidence,
-            status=self.status,
-            status_basis=self.status_basis,
-            merged_from=self.merged_from,
-            topic=self.topic,
+            sources=self.sources,
+            pinned=self.pinned,
         )
 
 
@@ -234,9 +176,9 @@ class MemoryEntry:
 class MemoryScope:
     """Which entries an operation sees: the project's (``project_id`` set) or the global ones.
 
-    ``root`` is used only for display and for resolving file evidence and basis
-    paths; it takes no part in identity, deduplication or versions. ``anchor``
-    describes whether the id came from a Git repository or a plain directory.
+    ``root`` is used only for display; it takes no part in identity or
+    versions. ``anchor`` describes whether the id came from a Git repository or
+    a plain directory.
     """
 
     scope: ScopeName
@@ -264,8 +206,6 @@ class StoredMemory:
 
     entry: MemoryEntry
     version: str
-    basis: BasisResult | None = None
-    archived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,22 +215,13 @@ class CreateResult:
     ref: str
     version: str
     created: bool
-    status: MemoryStatus | None = None
-    topic: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class MergeResult:
-    """The kept entry was written; deleted=False is a durable partial merge."""
+    """The new merged entry, absorbed refs that were retired, and those still on disk."""
 
-    version: str
-    deleted: bool
-
-
-@dataclass(frozen=True, slots=True)
-class ConsolidateResult:
-    """The kept entry was written; *deleted* were removed and *remaining* still exist."""
-
+    kept_ref: str
     version: str
     deleted: tuple[str, ...]
     remaining: tuple[str, ...]
@@ -301,13 +232,12 @@ class CatalogItem:
     """The fields the memory catalog shows for one entry."""
 
     ref: str
-    type: MemoryType
     title: str
-    applies_when: str | None
     updated: str
-    topic: str | None = None
-    created: str | None = None
-    merged_from: tuple[str, ...] = ()
+    created: str
+    pinned: bool = False
+    applies_when: str | None = None
+    body: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,7 +260,7 @@ class ProjectInfo:
 class MemoryStore(Protocol):
     """Where entries live. Sources are verified before an entry gets here; a backend only stores.
 
-    Every method but ``list_projects`` takes the scope it acts in. Errors are ``MemoryOperationError``.
+    Every method takes the scope it acts in. Errors are ``MemoryOperationError``.
     """
 
     async def list_entries(self, scope: MemoryScope) -> list[StoredMemory]:
@@ -340,16 +270,14 @@ class MemoryStore(Protocol):
     async def get(self, scope: MemoryScope, ref: str) -> StoredMemory: ...
 
     async def search(
-        self, scope: MemoryScope, query: str, cursor: str | None = None, *, with_global: bool = False
+        self, scopes: Sequence[MemoryScope], query: str, cursor: str | None = None
     ) -> tuple[list[StoredMemory], str | None]:
-        """One page of matches and the cursor of the next page, ``None`` on the last.
+        """One page of matches over the explicitly readable *scopes*, and the next cursor.
 
-        Covered: title, topic, applies_when, body, quote text, context text and
-        evidence excerpt, path and ref. A non-empty query is split into words
-        and an entry matches when it contains at least one; entries containing
-        all of them come first. An empty query lists everything newest first.
-        *with_global* on a project scope is the ``all`` scope: the project's and
-        the global entries ranked together under one cursor.
+        Covered: title, applies_when, body and source text. A non-empty query is
+        split into words and an entry matches when it contains at least one;
+        entries containing all of them come first. An empty query lists
+        everything newest first.
         """
         ...
 
@@ -359,18 +287,64 @@ class MemoryStore(Protocol):
         """Store *draft* with a fresh id and timestamps, or return the identical entry already stored."""
         ...
 
-    async def update(
-        self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft, *, keep_updated: bool = False
-    ) -> str:
-        """Replace the entry's content, keeping its id, type and creation time; returns the new version.
+    async def create_guarded(
+        self,
+        scope: MemoryScope,
+        draft: MemoryEntryDraft,
+        other_scopes: Sequence[MemoryScope] = (),
+        *,
+        host: str = "",
+    ) -> CreateResult | None:
+        """Create *draft* unless a source it carries was retired in any guarded scope.
 
-        ``keep_updated`` preserves the last content-write time for review and
-        status changes. Only main-session and extraction content writes refresh it.
+        The scopes' locks are taken in a fixed order (global before project)
+        and held from the deleted-registry check through the write, so a
+        deletion committed concurrently cannot be overtaken by this entry.
+        ``None`` means the draft was skipped: one of its source keys is
+        registered as deleted. *host* is the source host recorded in those keys.
         """
         ...
 
-    async def delete(self, scope: MemoryScope, ref: str, version: str) -> None:
-        """Delete the entry, readable or quarantined, if it is still at *version*."""
+    async def update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
+        """Replace the entry's content, keeping its id, creation time and accumulated sources.
+
+        The draft's sources are added to the ones the entry already stores; a
+        later deletion registers all of them. Returns the new version.
+        """
+        ...
+
+    async def update_guarded(
+        self,
+        scope: MemoryScope,
+        ref: str,
+        version: str,
+        draft: MemoryEntryDraft,
+        other_scopes: Sequence[MemoryScope] = (),
+        *,
+        host: str = "",
+    ) -> str | None:
+        """Update under the same two-scope locks and source check as ``create_guarded``.
+
+        ``None`` means one of the draft's source keys is retired in a guarded
+        scope; the entry is unchanged.
+        """
+        ...
+
+    async def delete(
+        self, scope: MemoryScope, ref: str, version: str, *, keep_copy: bool = False, host: str = ""
+    ) -> StoredMemory:
+        """Retire the entry if it is still at *version*; the returned entry is the retired one.
+
+        The registry replacement is the commit point: once it lands, ``read``,
+        ``search`` and the catalog no longer see the entry. Removing the file
+        afterwards is best effort and retried by a later write. *keep_copy*
+        belongs to automatic maintenance, which first copies the entry to the
+        scope's invisible ``.trash/``.
+        """
+        ...
+
+    async def delete_duplicate(self, scope: MemoryScope, ref: str, version: str, *, host: str = "") -> StoredMemory:
+        """Retire a duplicate only while an equivalent sibling still exists under the scope lock."""
         ...
 
     async def merge(
@@ -378,56 +352,22 @@ class MemoryStore(Protocol):
         scope: MemoryScope,
         keep_ref: str,
         keep_version: str,
-        drop_ref: str,
-        drop_version: str,
-        keep_draft: MemoryEntryDraft,
-    ) -> MergeResult:
-        """Write the kept entry before deleting the other under one scope lock.
-
-        A partial result confirms the new kept version, while the requested
-        deletion did not complete. A drop that no longer exists once the kept
-        entry is written is the intended end state and is not partial. Neither
-        outcome rolls back the kept entry.
-        """
-        ...
-
-    async def consolidate(
-        self,
-        scope: MemoryScope,
-        keep_ref: str,
-        keep_version: str,
         others: tuple[tuple[str, str], ...],
         keep_draft: MemoryEntryDraft,
-        *,
-        updated: str | None = None,
-    ) -> ConsolidateResult:
-        """Write the kept entry, then delete every other entry of *others* under one scope lock.
+    ) -> MergeResult:
+        """Consolidate *others* into the kept entry under one scope lock.
 
-        *others* pairs each ref with the version to delete. The kept entry keeps
-        its id, type, creation time and author. Its update time is *updated*, or
-        the latest original update time when omitted. *deleted* names the entries this
-        call removed (or found already gone), *remaining* those it could not
-        remove; remaining entries are never rolled back.
+        Every participant's version is checked, the full union of their stored
+        sources (within the stored cap) is read back, every replaced file is
+        backed up into ``.trash/``, ``keep_ref``'s file is atomically replaced,
+        and one registry replacement retires the absorbed ids — the only commit
+        point readers observe for those ids. ``keep_ref`` itself stays live, so
+        no unreferenced staging id is ever written. Old files are removed
+        afterwards.
         """
         ...
 
     async def unreadable(self, scope: MemoryScope) -> list[UnreadableMemory]: ...
-
-    async def archive(self, scope: MemoryScope, ref: str, version: str) -> None:
-        """Move the active entry to the scope's archive if it is still at *version*."""
-        ...
-
-    async def restore(self, scope: MemoryScope, ref: str) -> None:
-        """Move the archived entry back to the active scope."""
-        ...
-
-    async def restore_and_update(self, scope: MemoryScope, ref: str, version: str, draft: MemoryEntryDraft) -> str:
-        """Restore an archived entry with new content in one scope transaction.
-
-        A rejected or failed write leaves the archived entry unchanged. Only
-        the committed new version becomes active.
-        """
-        ...
 
     async def location(self, scope: MemoryScope) -> str | None:
         """Where the scope's entries are kept, for display; ``None`` for a backend with no file layout."""
@@ -468,76 +408,29 @@ def validate_draft(draft: MemoryEntryDraft, *, scope: ScopeName | None = None) -
 def draft_problems(draft: MemoryEntryDraft, *, scope: ScopeName | None = None) -> list[str]:
     """Every schema rule *draft* breaks, as short phrases; empty when it is valid."""
     problems: list[str] = []
-    if draft.type not in MEMORY_TYPES:
-        problems.append(f"type must be one of {', '.join(MEMORY_TYPES)}")
     if draft.written_by not in WRITERS:
         problems.append(f"written_by must be one of {', '.join(WRITERS)}")
     _check_text(problems, "title", draft.title, MAX_TITLE, required=True, one_line=True)
     _check_text(problems, "applies_when", draft.applies_when, MAX_APPLIES_WHEN)
     _check_text(problems, "body", draft.body, MAX_BODY, required=True)
-    problems.extend(topic_problems(draft.topic))
-    if len(draft.quotes) > MAX_STORED_QUOTES:
-        problems.append(f"at most {MAX_STORED_QUOTES} quotes")
-    for index, quote in enumerate(draft.quotes):
-        if quote.via not in QUOTE_VIAS:
-            problems.append(f"quotes[{index}].via must be one of {', '.join(QUOTE_VIAS)}")
-        limit = MAX_DIRECT_QUOTE if quote.via in ("remember", "cli") else MAX_QUOTE
-        _check_text(problems, f"quotes[{index}].text", quote.text, limit, required=True)
-        if quote.session is None and quote.via != "cli":
-            problems.append(f"quotes[{index}] needs the session it was said in")
-        _check_at(problems, f"quotes[{index}].at", quote.at)
-    if draft.context is not None:
-        _check_text(problems, "context.text", draft.context.text, MAX_CONTEXT, required=True)
-        _check_at(problems, "context.at", draft.context.at)
-    if len(draft.evidence) > MAX_STORED_EVIDENCE:
-        problems.append(f"at most {MAX_STORED_EVIDENCE} evidence items")
-    for index, item in enumerate(draft.evidence):
-        _evidence_problems(problems, f"evidence[{index}]", item)
-    if draft.status not in (None, "withdrawn"):
-        problems.append("status must be withdrawn or omitted")
-    if (draft.status is None) != (draft.status_basis is None):
-        problems.append("status and status_basis must appear together")
-    if draft.status_basis is not None:
-        _quote_problems(problems, "status_basis", draft.status_basis)
-    _merged_from_problems(problems, draft.merged_from, scope)
-    if draft.type == "intent" and draft.written_by != "user" and not draft.quotes:
-        problems.append("an intent entry needs the user's words in quotes")
-    if draft.type == "engineering" and not draft.evidence:
-        problems.append("an engineering entry needs evidence")
+    if not isinstance(draft.pinned, bool):
+        problems.append("pinned must be true or false")
+    elif draft.pinned and scope == "global":
+        problems.append("only a project entry can be pinned")
+    if not draft.sources:
+        problems.append("an entry needs the user's words in sources")
+    if len(draft.sources) > MAX_STORED_SOURCES:
+        problems.append(f"at most {MAX_STORED_SOURCES} sources")
+    for index, source in enumerate(draft.sources):
+        if not isinstance(source, UserQuote):
+            problems.append(f"sources[{index}] must be a user quote")
+            continue
+        _check_text(problems, f"sources[{index}].text", source.text, MAX_QUOTE, required=True)
+        _check_text(problems, f"sources[{index}].session", source.session, None, required=True)
+        _check_text(problems, f"sources[{index}].item", source.item, None)
+        _check_text(problems, f"sources[{index}].host", source.host, 64)
+        _check_at(problems, f"sources[{index}].at", source.at)
     return problems
-
-
-def _quote_problems(problems: list[str], name: str, quote: Quote) -> None:
-    if not isinstance(quote, Quote):
-        problems.append(f"{name} must be a user quote")
-        return
-    if quote.via not in QUOTE_VIAS:
-        problems.append(f"{name}.via must be one of {', '.join(QUOTE_VIAS)}")
-    limit = MAX_DIRECT_QUOTE if quote.via in ("remember", "cli") else MAX_QUOTE
-    _check_text(problems, f"{name}.text", quote.text, limit, required=True)
-    if quote.session is None and quote.via != "cli":
-        problems.append(f"{name} needs the session it was said in")
-    _check_at(problems, f"{name}.at", quote.at)
-
-
-def _merged_from_problems(problems: list[str], refs: tuple[str, ...], scope: ScopeName | None) -> None:
-    if not isinstance(refs, tuple):
-        problems.append("merged_from must contain memory refs")
-        return
-    seen_scopes: set[str] = set()
-    for index, ref in enumerate(refs):
-        if not isinstance(ref, str):
-            problems.append(f"merged_from[{index}] must be a memory ref")
-            continue
-        ref_scope, separator, entry_id = ref.partition(":")
-        if separator != ":" or ref_scope not in SCOPE_NAMES or not ENTRY_ID_RE.fullmatch(entry_id):
-            problems.append(f"merged_from[{index}] must be a memory ref")
-            continue
-        seen_scopes.add(ref_scope)
-        if scope is not None and ref_scope != scope:
-            problems.append(f"merged_from[{index}] must belong to {scope} scope")
-    if len(seen_scopes) > 1:
-        problems.append("merged_from refs must belong to one scope")
 
 
 def is_zoned_timestamp(value: str) -> bool:
@@ -559,31 +452,6 @@ def _check_at(problems: list[str], name: str, value: str | None) -> None:
     # Only the "...Z" form is written, so an entry reads back exactly as it was saved and dedupes against itself.
     if value is not None and not (isinstance(value, str) and value.endswith("Z") and is_zoned_timestamp(value)):
         problems.append(f"{name} must be a UTC timestamp ending in Z")
-
-
-def _evidence_problems(problems: list[str], name: str, item: Evidence) -> None:
-    # Only args and excerpts have budgets in the design; a path, tool name or reference is as long as it is.
-    if isinstance(item, ToolResultEvidence):
-        _check_text(problems, f"{name}.tool", item.tool, None, required=True)
-        _check_text(problems, f"{name}.args", item.args, MAX_ARGS)
-        _check_text(problems, f"{name}.excerpt", item.excerpt, MAX_EXCERPT, required=True)
-        _check_at(problems, f"{name}.at", item.at)
-    elif isinstance(item, FileEvidence):
-        if not PROJECT_ID_RE.fullmatch(item.project):
-            problems.append(f"{name}.project must be a project id")
-        _check_text(problems, f"{name}.path", item.path, None, required=True)
-        if item.sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", item.sha256):
-            problems.append(f"{name}.sha256 must be 64 hex characters")
-        if item.bytes < 0:
-            problems.append(f"{name}.bytes must not be negative")
-    elif isinstance(item, ReferenceEvidence):
-        _check_text(problems, f"{name}.ref", item.ref, None, required=True)
-        _check_text(problems, f"{name}.note", item.note, None)
-    elif isinstance(item, UserReportEvidence):
-        _check_text(problems, f"{name}.excerpt", item.excerpt, MAX_EXCERPT, required=True)
-        _check_at(problems, f"{name}.at", item.at)
-    else:
-        problems.append(f"{name} has an unknown kind")
 
 
 def _check_text(
@@ -613,11 +481,11 @@ def _check_text(
 def payload_key(scope: ScopeName, draft: MemoryEntryDraft) -> str:
     """A canonical serialization of an entry's content; two entries are duplicates when their keys are equal.
 
-    Identity, timestamps and who wrote it are left out on purpose: the same
-    words saved again under the same scope, by the user or the model, find the
-    entry already stored.
+    Identity, timestamps, who wrote it and whether it is pinned are left out on
+    purpose: the same rule saved again under the same scope finds the entry
+    already stored.
     """
     content = asdict(draft)
-    for name in ("written_by", "status", "status_basis", "merged_from", "topic"):
+    for name in ("written_by", "pinned"):
         del content[name]
     return json.dumps({"scope": scope, **content}, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

@@ -219,16 +219,6 @@ REGULAR_RULES = (
         "tests/app/memory_hosts",
         ("src/chrys/app/memory_hosts/**", "src/chrys/service/memory/**", "tests/app/memory_hosts/**"),
     ),
-    # The concurrent change-log writers execute this worker by file path.
-    TestRule(
-        "tests/service/memory/storage/test_file_change_log.py",
-        (
-            "src/chrys/service/memory/change_log.py",
-            "src/chrys/service/memory/storage/file_change_log.py",
-            "src/chrys/service/memory/storage/layout.py",
-            "tests/service/memory/storage/change_log_worker.py",
-        ),
-    ),
     TestRule("tests/app/tui/behaviors/test_startup_imports.py", ("src/chrys/**",)),
     TestRule("tests/service/approval/test_formal_core.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/app/tui/screens/test_approval_review_reason.py", ("src/chrys/service/approval/principles.json",)),

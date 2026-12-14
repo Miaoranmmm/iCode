@@ -180,7 +180,7 @@ class _Host:
         self.writer = SimpleNamespace(save_current_session=self._record_session_save)
         self.loader = SkillRefreshLoader(self.current)
 
-    async def _record_session_save(self) -> bool:
+    async def _record_session_save(self, *, memory_turn: bool = False) -> bool:
         self.current.loaded.bindings._order.append("save")
         self.saved = True
         return self.save_result

@@ -10,14 +10,18 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
+from chrys.foundation.models.turns import turn_slices
 from chrys.foundation.recovery import RecoveryPersistOutcome
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session import checkpoint as session_checkpoint
+from chrys.service.session.memory_sources import PersistedMemoryTurn, source_dialogue
 from chrys.service.session.persistence import has_real_messages
 from chrys.service.trajectory.items import ensure_history_item_ids
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.foundation.models.workspace import Workspace
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
@@ -71,12 +75,14 @@ class SessionWriter:
         current: CurrentAgent,
         turn_state: TurnRuntimeState,
         workspace_change_tracker: WorkspaceChangeTracker,
+        on_memory_turn_saved: Callable[[PersistedMemoryTurn], Awaitable[None]] | None = None,
     ) -> None:
         self._persistence = persistence
         self._session = session
         self._current = current
         self._turn_state = turn_state
         self._workspace_change_tracker = workspace_change_tracker
+        self._on_memory_turn_saved = on_memory_turn_saved
         # Crash-recovery checkpoint writes are dispatched to a background task
         # so the per-round-trip LLM call never blocks on the sidecar's fsync +
         # file lock (slow on Windows under load).  ``_pending_recovery_state``
@@ -139,7 +145,7 @@ class SessionWriter:
             ),
         )
 
-    async def save_current_session(self, *, raise_on_error: bool = False) -> bool:
+    async def save_current_session(self, *, raise_on_error: bool = False, memory_turn: bool = False) -> bool:
         """Auto-save the current chat session state to disk."""
         # Drain any in-flight recovery write first.  ``save_session`` deletes the
         # sidecar structurally; flushing first guarantees that delete is the last
@@ -218,6 +224,7 @@ class SessionWriter:
         # first persists it; items created on the normal paths already do.
         ensure_history_item_ids(self._current.loaded.bindings.backend.history_state.get("messages", ()))
         identity = self.session_identity()
+        recorded_turn = self._memory_turn(identity) if memory_turn and self._on_memory_turn_saved is not None else None
         saved = await self._persistence.save_session(
             identity.session_id,
             self._current.loaded.bindings.backend.history_state,
@@ -225,6 +232,11 @@ class SessionWriter:
             service_session_id=service_session_id,
             raise_on_error=raise_on_error,
         )
+        if saved and recorded_turn is not None and self._on_memory_turn_saved is not None:
+            try:
+                await self._on_memory_turn_saved(recorded_turn)
+            except OSError, ValueError:
+                logger.warning("Could not register the persisted turn for memory maintenance", exc_info=True)
         if saved and self._session.session_id is not None:
             from chrys.foundation.observability.sink import get_otel_sink
 
@@ -237,6 +249,30 @@ class SessionWriter:
             recovered_from_sidecar = await self._persistence.recovery_session_wins(self._session.session_id)
             self._session.mark_recovered_from_sidecar(recovered_from_sidecar)
         return saved
+
+    def _memory_turn(self, identity: SessionIdentity) -> PersistedMemoryTurn | None:
+        session_id = identity.session_id
+        directory = self._session.session_dir
+        workspace = identity.metadata["workspace"]
+        profile = identity.metadata["model_profile"]
+        if session_id is None or directory is None or workspace is None or profile is None:
+            return None
+        loaded = self._current.require_loaded()
+        messages = loaded.bindings.backend.history_state.get("messages", [])
+        turns = turn_slices(messages)
+        if not turns:
+            return None
+        start, end = turns[-1]
+        dialogue = source_dialogue(session_id, messages[start:end])
+        if not any(message.kind == "user" for message in dialogue):
+            return None
+        return PersistedMemoryTurn(
+            session_id,
+            directory,
+            workspace.primary_cwd,
+            profile,
+            tuple(message.item for message in dialogue if message.item is not None),
+        )
 
     async def save_checkpoint(self) -> None:
         """Snapshot an interrupted-form sidecar for crash recovery at an LLM boundary.

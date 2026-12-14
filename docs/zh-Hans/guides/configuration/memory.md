@@ -46,3 +46,39 @@ iCode 会先加载该目录直属的 `.md` 和 `.txt` 文件，再逐层扫描�
 * 添加的条目类型与实际路径是否匹配（文件条目应指向文件，文件夹条目应指向文件夹）。
 * 是否出现内容超过 35,000 词元或部分文件被跳过的警告。
 * 修改配置后是否点击了“保存”。
+
+## iCode TUI 动态记忆
+
+iCode TUI 根会话支持自动记忆 v2。在个人 `settings.yaml` 中将 `memory.enabled` 设为 `true` 即可启用，默认关闭。
+
+```yaml
+memory:
+  enabled: true
+```
+
+`memory.maintain_enabled`（默认开启，依赖 `memory.enabled`）控制后台提取。后台只读取开启期间登记的已完成根会话，并使用会话绑定的模型。你可以在会话中说“记住……”或“忘掉这条……”。删除需要你在 TUI 中批准。智能体可读取项目及已授权的全局记忆。`AGENTS.md` 静态规范照常加载。
+
+## Antigravity 记忆工具
+
+Antigravity 的记忆工具会在保存前核对用户原话。修改条目的标题、规则或适用条件，需要提供当前对话可见、且该条目尚未使用过的原话；仅切换置顶可以保留原有证据。永久删除需要引用用户的删除原话，除非宿主已经通过真实用户界面获得批准。
+
+同一消息中已保存引文的更短摘录不算新证据。后台抽取批次发送前，iCode 会检查每个会话的授权、会话记录和模型路由。更改后台模型的连接目标后，请开启新的 Antigravity 会话，为之后的消息授权。
+
+在 macOS 和 Linux 上，Antigravity 将条目存入 `~/.chrys/memory-v2`。后台整理分批处理记忆库，可以合并规则和适用条件相同的条目，也可以删除正文和条件均已写入静态说明的条目。受影响条目的备份保留 30 天。
+
+撤销某个会话的后台抽取授权，可以在下次会话启动前移除 `--auto-extract-profile`，或执行 `uv run python -m chrys.app.memory_hosts.maintain --revoke-session <conversation_id>`。使用独立记忆库时，另加 `--memory-dir <path>`。撤权会阻止后续从该会话抽取，已有条目会保留。
+
+后台维护读取每份说明文件的上限为 64 KiB。项目 `GEMINI.md` 的单行引用只能指向项目内的相对路径，不能使用符号链接。迁移会先在私有暂存目录中构建并校验整库，再发布到目标目录；同一作用域内的源文件身份冲突会阻止发布。未完成的迁移不会发布目标目录，诊断清单会保存在备份目录。
+
+没有 `extraction.json` 时，迁移可以不带旧抽取基线继续。该文件存在但无法读取或解析时，迁移会标为未完成，不发布目标目录，并以非零状态退出。
+
+## Codex 记忆工具
+
+Codex 可通过 `memory_search`、`memory_read` 和 `memory_save` 访问与 Antigravity 共用的 `memory-v2` 记忆库。在安装了 iCode 的环境中，用 `python -m chrys.app.memory_hosts.mcp_server --host codex --mode read-write` 配置 `chrys-memory` MCP 服务。
+
+在 Codex 中配置以下两个钩子，命令均为同一环境中的 `python -m chrys.app.memory_hosts.codex`。
+
+- `SessionStart` 的匹配器设为 `^(startup|clear|fork)$`。每个新对话的首次请求会带上当前工作区和全局记忆目录，置顶规则和 Antigravity 相同。将命令的 `"additionalContextLimit"` 设为 `0`，让 Codex 完整接收由 iCode 控制预算的目录。
+- `PreToolUse` 的匹配器设为 `^mcp__chrys[-_]memory__memory_(search|read|save)$`，将记忆工具绑定到当前对话。请在要求保存记忆的同一条消息中写明规则。Codex 会核对本轮用户原话，并默认保存到当前工作区。
+
+在 Codex 中审查并信任这两个钩子，然后新开对话。

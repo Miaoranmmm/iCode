@@ -83,7 +83,7 @@ from chrys.foundation.config.settings import (
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import Warning
+from chrys.foundation.events.types import SessionReady, Warning
 from chrys.foundation.i18n import Localizer, MessageRef, msg
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.platform.signals import HANGUP_SIGNALS
@@ -328,6 +328,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self._update_check = update_check
         self._update_check_task: asyncio.Task[None] | None = None
         self._left_behind_task: asyncio.Task[None] | None = None
+        self._memory_maintenance_task: asyncio.Task[None] | None = None
         self._terminal_graphics: TerminalGraphics | None = None
         self._main_screen: MainScreen | None = None
         self._gc_freeze_watchdog: Timer | None = None
@@ -1038,6 +1039,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     async def on_mount(self) -> None:
         """Start the main screen after the optional loading shell paints."""
         await self._program_status_reporter.subscribe()
+        await self._bus.subscribe(SessionReady, self._on_memory_session_ready)
         self._set_terminal_title_for_cwd()
         # Closing the terminal or SIGTERM quits without asking, so the session's background commands stop.
         for signum in HANGUP_SIGNALS:
@@ -1049,6 +1051,27 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         if profile is not None:
             self._startup_task = asyncio.create_task(self._start_engine_after_refresh(profile, screen))
         self._left_behind_task = asyncio.create_task(self._offer_to_stop_left_behind(screen))
+
+    async def _on_memory_session_ready(self, event: SessionReady) -> None:
+        if self._memory_maintenance_task is not None:
+            self._memory_maintenance_task.cancel()
+            self._memory_maintenance_task = None
+        if self._settings.memory_enabled and self._settings.memory_maintain_enabled and event.primary_cwd:
+            self._memory_maintenance_task = asyncio.create_task(self._schedule_memory_maintenance(event))
+
+    async def _schedule_memory_maintenance(self, event: SessionReady) -> None:
+        from chrys.app.memory_hosts.icode import IDLE_SECONDS, schedule_maintenance
+
+        try:
+            waiting = await asyncio.to_thread(
+                schedule_maintenance, self._settings, event.primary_cwd, event.session_id or ""
+            )
+            if waiting:
+                # The session we just left may have been saved during the switch.
+                await asyncio.sleep(IDLE_SECONDS)
+                await asyncio.to_thread(schedule_maintenance, self._settings, event.primary_cwd, event.session_id or "")
+        except OSError, ValueError:
+            logger.warning("Could not schedule memory maintenance", exc_info=True)
 
     async def _mount_main_after_refresh(self) -> None:
         """Own deferred screen construction and agent startup as one task."""
@@ -1301,6 +1324,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
 
     async def on_unmount(self) -> None:
         """Shutdown engine on exit."""
+        await self._bus.unsubscribe(SessionReady, self._on_memory_session_ready)
+        if self._memory_maintenance_task is not None:
+            self._memory_maintenance_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._memory_maintenance_task
         # While the terminal can still be written (Unmount precedes the
         # driver close), settle the OSC 7501 record on idle and stop
         # reporting; the engine shutdown below then cannot overwrite it.
@@ -1447,6 +1475,7 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
     from chrys.foundation.config.warnings import settings_warning_events
     from chrys.orchestration.engine.assembly import assemble_agent_engine
     from chrys.orchestration.startup import bootstrap_runtime, configure_utf8_stdio
+    from chrys.service.session.memory_sources import PersistedMemoryTurn
     from chrys.service.state.store import JsonFileStateStore
 
     configure_utf8_stdio()
@@ -1506,6 +1535,11 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             on_buddy_successful_turn()
             session_title_updater.on_turn_finished()
 
+        async def _on_memory_turn_saved(turn: PersistedMemoryTurn) -> None:
+            from chrys.app.memory_hosts.icode import register_memory_turn
+
+            await asyncio.to_thread(register_memory_turn, turn, engine.settings)
+
         engine = assemble_agent_engine(
             bus,
             loaded_settings=loaded,
@@ -1514,6 +1548,7 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             model_registry=model_registry,
             on_successful_turn=_on_successful_turn,
             on_turn_started=session_title_updater.on_turn_started,
+            on_memory_turn_saved=_on_memory_turn_saved,
             surface=SessionSurface.TUI,
             record_hook_runs=True,
         )

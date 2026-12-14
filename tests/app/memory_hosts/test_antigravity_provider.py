@@ -29,7 +29,12 @@ from chrys.app.memory_hosts.host_process import HostKey, ProcessInfo
 from chrys.app.memory_hosts.mcp_server import MemoryTools, create_server
 from chrys.service.memory.project import bind_project
 from chrys.service.memory.storage.file_store import FileMemoryStore
-from chrys.service.memory.storage.store import GLOBAL_SCOPE, MemoryOperationError
+from chrys.service.memory.storage.store import (
+    GLOBAL_SCOPE,
+    MemoryEntryDraft,
+    MemoryOperationError,
+    UserQuote,
+)
 from chrys.service.memory.verification import ConversationView
 from tests.app.memory_hosts.test_antigravity_conversation import (
     SERVER,
@@ -83,6 +88,7 @@ class Harness:
         project: str | None = "__workspace__",
         artifacts: Path | None = None,
         transcript: Transcript | None = None,
+        allow_global: bool = False,
     ) -> CallTicket:
         host = self.provider.host
         assert host is not None
@@ -98,6 +104,7 @@ class Harness:
             SERVER,
             tool,
             canonical_args_digest(arguments or {}),
+            allow_global,
         )
         self.registry.issue_ticket(self.tree, ticket)
         return ticket
@@ -127,6 +134,11 @@ def harness(tmp_path: Path) -> Harness:
     )
 
 
+def project_scope(context: object) -> object | None:
+    scopes = context.scopes if hasattr(context, "scopes") else context.writable
+    return next((scope for scope in scopes if scope.scope == "project"), None)
+
+
 def _assert_source_error(
     error: pytest.ExceptionInfo[MemoryOperationError], message: str = ANTIGRAVITY_SOURCE_UNAVAILABLE
 ) -> None:
@@ -145,9 +157,9 @@ def test_the_provider_is_the_verified_tool_and_host_policy_provider(harness: Har
     assert create_server(store, "read-only", harness.provider).instructions == ANTIGRAVITY_READ_ONLY_INSTRUCTIONS
 
 
-async def test_absent_metadata_reads_only_global_and_never_writes(harness: Harness) -> None:
+async def test_absent_metadata_reads_nothing_and_never_writes(harness: Harness) -> None:
     reading = await harness.provider.read_tool_context("memory_read", {}, None)
-    assert reading.project is None and reading.session_id is None
+    assert reading.scopes == () and reading.session_id is None
     with pytest.raises(MemoryOperationError) as failure:
         await harness.provider.write_tool_context("memory_save", {}, None)
     _assert_source_error(failure)
@@ -200,7 +212,7 @@ async def test_read_binds_the_ticket_workspace_and_reports_the_conversation(harn
     reading = await harness.provider.read_tool_context(
         "memory_read", {}, meta(SESSION, 2, harness.transcript.artifacts)
     )
-    assert reading.project == await asyncio.to_thread(bind_project, str(harness.workspace))
+    assert project_scope(reading) == await asyncio.to_thread(bind_project, str(harness.workspace))
     assert reading.session_id == SESSION
     # A consumed ticket cannot be replayed.
     with pytest.raises(MemoryOperationError) as failure:
@@ -209,7 +221,7 @@ async def test_read_binds_the_ticket_workspace_and_reports_the_conversation(harn
 
 
 async def test_write_builds_only_the_view_before_the_anchor(harness: Harness) -> None:
-    arguments = {"type": "intent"}
+    arguments: dict[str, object] = {}
     write_rows(
         harness.transcript.path,
         [
@@ -223,9 +235,45 @@ async def test_write_builds_only_the_view_before_the_anchor(harness: Harness) ->
     writing = await harness.provider.write_tool_context(
         "memory_save", arguments, meta(SESSION, 4, harness.transcript.artifacts)
     )
-    assert writing.project == await asyncio.to_thread(bind_project, str(harness.workspace))
+    assert project_scope(writing) == await asyncio.to_thread(bind_project, str(harness.workspace))
     assert [message.kind for message in writing.view.messages] == ["user", "tool_result"]
     assert writing.view.messages[1].attributes == (("tool", "memory_read"), ("args", "{}"))
+
+
+async def test_a_delete_context_carries_a_host_ticket_bound_to_its_ref_and_version(harness: Harness) -> None:
+    store = FileMemoryStore(harness.registry.root)
+    scope = await asyncio.to_thread(bind_project, str(harness.workspace))
+    stored = await store.create(
+        scope,
+        MemoryEntryDraft(
+            title="Old rule", body="Remove it.", written_by="user", sources=(UserQuote("old words", "s"),)
+        ),
+    )
+    arguments: dict[str, object] = {"ref": stored.ref, "version": stored.version, "confirm": True}
+    write_rows(
+        harness.transcript.path,
+        [
+            user(0, "Use the workspace formatter."),
+            planner(1, (call(arguments={}),)),
+            generic(2, "Earlier tool output."),
+            planner(3, (call(tool="memory_delete", arguments=arguments),)),
+        ],
+    )
+    harness.issue(4, tool="memory_delete", arguments=arguments)
+    context = await harness.provider.write_tool_context(
+        "memory_delete", arguments, meta(SESSION, 4, harness.transcript.artifacts)
+    )
+
+    assert context.host == "antigravity"
+    assert context.delete_approval is not None
+    assert (context.delete_approval.ref, context.delete_approval.version) == (stored.ref, stored.version)
+    harness.issue(4, tool="memory_delete", arguments=arguments)
+    result = await MemoryTools(store, "read-write", harness.provider).call(
+        "memory_delete", arguments, meta(SESSION, 4, harness.transcript.artifacts)
+    )
+    assert context.delete_approval.user_confirmed is False
+    assert result.isError is True
+    assert len(await store.list_entries(scope)) == 1
 
 
 async def test_two_conversations_in_one_provider_keep_their_own_workspace_and_session(
@@ -254,9 +302,9 @@ async def test_two_conversations_in_one_provider_keep_their_own_workspace_and_se
     harness.registry.issue_ticket(harness.tree, reading)
     other = await harness.provider.read_tool_context("memory_read", {}, meta(SESSION_B, 2, other_artifacts))
     assert own.session_id == SESSION and other.session_id == SESSION_B
-    assert own.project != other.project
-    assert other.project == await asyncio.to_thread(bind_project, str(other_workspace))
-    assert (await harness.provider.read_tool_context("memory_read", {}, None)).project is None
+    assert project_scope(own) != project_scope(other)
+    assert project_scope(other) == await asyncio.to_thread(bind_project, str(other_workspace))
+    assert (await harness.provider.read_tool_context("memory_read", {}, None)).scopes == ()
 
 
 async def test_the_same_conversation_and_step_can_only_be_admitted_once(harness: Harness) -> None:
@@ -337,7 +385,7 @@ async def test_a_host_that_died_after_the_wait_is_rechecked_before_returning(
 async def test_a_transcript_rewritten_while_the_view_is_built_is_refused(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    arguments = {"type": "intent"}
+    arguments: dict[str, object] = {}
     write_rows(
         harness.transcript.path,
         [user(0, "Use the workspace formatter."), planner(1, (call(tool="memory_save", arguments=arguments),))],
@@ -361,7 +409,7 @@ async def test_a_transcript_rewritten_while_the_view_is_built_is_refused(
 async def test_a_transcript_rewritten_after_the_wait_is_refused(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    arguments = {"type": "intent"}
+    arguments: dict[str, object] = {}
     write_rows(
         harness.transcript.path,
         [user(0, "Use the workspace formatter."), planner(1, (call(tool="memory_save", arguments=arguments),))],
@@ -400,26 +448,25 @@ async def test_without_a_workspace_only_an_explicit_global_scope_can_be_saved(ha
         harness.transcript.path,
         [user(0, "Remember the linter."), planner(1, (call(tool="memory_save", arguments={}),))],
     )
-    harness.issue(2, tool="memory_save", project=None)
+    harness.issue(2, tool="memory_save", project=None, allow_global=True)
     writing = await harness.provider.write_tool_context(
         "memory_save", {}, meta(SESSION, 2, harness.transcript.artifacts)
     )
-    assert isinstance(writing, WriteContext) and writing.project is None
+    assert isinstance(writing, WriteContext) and project_scope(writing) is None
 
     store = FileMemoryStore(harness.root / "memory")
     tools = MemoryTools(store, "read-write", harness.provider)
     global_arguments = {
-        "type": "intent",
         "title": "Use the linter",
         "body": "Use the workspace linter.",
         "scope": "global",
-        "user_quotes": [{"text": "Remember the linter."}],
+        "sources": [{"text": "Remember the linter.", "session": SESSION}],
     }
     append_rows(
         harness.transcript.path,
         [generic(2, "Saved."), planner(3, (call(tool="memory_save", arguments=global_arguments),))],
     )
-    harness.issue(4, tool="memory_save", project=None, arguments=global_arguments)
+    harness.issue(4, tool="memory_save", project=None, arguments=global_arguments, allow_global=True)
     saved = await tools.call("memory_save", global_arguments, meta(SESSION, 4, harness.transcript.artifacts))
     assert saved.isError is False
     assert len(await store.list_entries(GLOBAL_SCOPE)) == 1
@@ -436,3 +483,86 @@ async def test_without_a_workspace_only_an_explicit_global_scope_can_be_saved(ha
     harness.issue(7, tool="memory_save", project=None, arguments=project_arguments)
     rejected = await tools.call("memory_save", project_arguments, meta(SESSION, 7, harness.transcript.artifacts))
     assert rejected.isError is True
+
+
+async def test_a_missing_workspace_without_host_authorization_is_not_global(harness: Harness) -> None:
+    write_rows(
+        harness.transcript.path,
+        [user(0, "Remember the linter."), planner(1, (call(tool="memory_save", arguments={}),))],
+    )
+    harness.issue(2, tool="memory_save", project=None)
+    with pytest.raises(MemoryOperationError) as failure:
+        await harness.provider.write_tool_context("memory_save", {}, meta(SESSION, 2, harness.transcript.artifacts))
+    assert failure.value.kind == "memory_store_unavailable"
+
+
+async def test_rewind_during_scope_lock_acquisition_rejects_the_commit(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from chrys.service.memory.storage import file_store
+
+    store = FileMemoryStore(harness.registry.root)
+    arguments = {
+        "title": "Formatter",
+        "body": "Use the formatter.",
+        "sources": [{"text": "Use the workspace formatter.", "session": SESSION}],
+    }
+    write_rows(
+        harness.transcript.path,
+        [user(0, "Use the workspace formatter."), planner(1, (call(tool="memory_save", arguments=arguments),))],
+    )
+    harness.issue(2, tool="memory_save", arguments=arguments)
+    original = file_store.scope_locks
+
+    @contextmanager
+    def rewind(root, scopes):
+        with original(root, scopes):
+            write_rows(harness.transcript.path, [user(0, "A different branch.")])
+            yield
+
+    monkeypatch.setattr(file_store, "scope_locks", rewind)
+    result = await MemoryTools(store, "read-write", harness.provider).call(
+        "memory_save", arguments, meta(SESSION, 2, harness.transcript.artifacts)
+    )
+    assert result.isError is True
+    scope = await asyncio.to_thread(bind_project, str(harness.workspace))
+    assert await store.list_entries(scope) == []
+
+
+async def test_project_rebinding_during_scope_lock_rejects_commit(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from chrys.app.memory_hosts.antigravity import provider
+    from chrys.service.memory.storage import file_store
+    from chrys.service.memory.storage.store import MemoryScope
+
+    store = FileMemoryStore(harness.registry.root)
+    arguments = {
+        "title": "Formatter",
+        "body": "Use the formatter.",
+        "sources": [{"text": "Use the workspace formatter.", "session": SESSION}],
+    }
+    write_rows(
+        harness.transcript.path,
+        [user(0, "Use the workspace formatter."), planner(1, (call(tool="memory_save", arguments=arguments),))],
+    )
+    harness.issue(2, tool="memory_save", arguments=arguments)
+    original = file_store.scope_locks
+    scope = await asyncio.to_thread(bind_project, str(harness.workspace))
+
+    @contextmanager
+    def rebind(root, scopes):
+        with original(root, scopes):
+            monkeypatch.setattr(provider, "bind_project", lambda directory: MemoryScope("project", "fedcba9876543210"))
+            yield
+
+    monkeypatch.setattr(file_store, "scope_locks", rebind)
+    result = await MemoryTools(store, "read-write", harness.provider).call(
+        "memory_save", arguments, meta(SESSION, 2, harness.transcript.artifacts)
+    )
+    assert result.isError is True
+    assert await store.list_entries(scope) == []
